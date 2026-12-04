@@ -26,6 +26,14 @@ void requireLayout(const DFlashDraftLayout &layout) {
     throw WeightStoreError("draft selector kernels are compiled for rank " +
                            std::to_string(SPLASH_DRAFT_SELECTOR_RANK));
   }
+  if (layout.targetLayerCount > layout.targetLayers.size() ||
+      layout.attentionSize % layout.attentionHeadDimension)
+    throw WeightStoreError("invalid DFlash draft attention layout");
+  try {
+    (void)ops::DraftAttention::plan(layout.attentionShape(), 1, 1);
+  } catch (const std::invalid_argument &error) {
+    throw WeightStoreError(error.what());
+  }
 }
 
 // The key and value rows of each layer's fused QKV projection, a view of its
@@ -52,7 +60,9 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
 } // namespace
 
 DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
-                              uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers) {
+                              uint32_t intermediateSize, float rotaryTheta,
+                              std::span<const uint32_t> targetLayers,
+                              uint32_t queryHeads, uint32_t kvHeads, bool causal) {
   constexpr uint32_t most = ExecutionLimits::maximumDraftTargetLayers;
   if (targetLayers.empty() || targetLayers.size() > most ||
       std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end())
@@ -63,17 +73,21 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
   if (!intermediateSize || intermediateSize % 64)
     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
   if (!(rotaryTheta > 0)) throw std::invalid_argument("a DFlash2 draft's rotary theta is positive");
+  if (!((queryHeads == 32 && kvHeads == 8 && !causal) ||
+        (queryHeads == 16 && kvHeads == 2 && causal)))
+    throw std::invalid_argument("unsupported compiled draft attention shape");
   DFlashDraftLayout layout{.layers = layers,
                            .hiddenSize = hiddenSize,
                            .vocabularySize = vocabularySize,
                            .dynamicSize = draft_dynamic_width(hiddenSize),
-                           .qkvSize = SPLASH_DRAFT_QKV_WIDTH,
-                           .attentionSize = SPLASH_DRAFT_ATTENTION_WIDTH,
+                           .qkvSize = (queryHeads + 2 * kvHeads) * SPLASH_DRAFT_HEAD_DIMENSION,
+                           .attentionSize = queryHeads * SPLASH_DRAFT_HEAD_DIMENSION,
                            .intermediateSize = intermediateSize,
                            .attentionHeadDimension = SPLASH_DRAFT_HEAD_DIMENSION,
                            .rotaryTheta = rotaryTheta,
                            .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
-                           .kvHeads = SPLASH_DRAFT_KV_HEADS,
+                           .kvHeads = kvHeads,
+                           .causal = causal,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   requireLayout(layout);

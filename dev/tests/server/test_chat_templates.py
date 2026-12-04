@@ -12,7 +12,7 @@ from transformers import PreTrainedTokenizerFast
 
 from dev.tests import server_fixtures as fixtures
 from server import chat_messages, chat_templates
-from server.chat_format import FLINT, QWEN, REASONING_EFFORTS
+from server.chat_format import FLINT, QWEN, QWEN4, REASONING_EFFORTS
 from server.chat_templates import (
     IN_PLACE,
     LATER_SYSTEM_UNSUPPORTED,
@@ -236,6 +236,94 @@ def variants(name):
                 "and message.role != 'developer'-%}",
             ),
         )
+
+
+class Qwen4TemplateTests(unittest.TestCase):
+    def frontend(self, **options):
+        return chat_frontend(source("qwen4"), chat_format=QWEN4, **options)
+
+    def test_official_template_defaults_to_high_and_accepts_effort_retries(self):
+        app = self.frontend()
+        self.assertEqual(
+            app.reasoning,
+            {"thinks": True, "efforts": ["low", "high", "xhigh"], "default": "high"},
+        )
+        body = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}]}
+        for fields, effort in (
+            ({}, "high"),
+            ({"reasoning_effort": "none"}, "off"),
+            ({"reasoning_effort": "low"}, "low"),
+            ({"reasoning_effort": "high"}, "high"),
+            ({"reasoning_effort": "xhigh"}, "xhigh"),
+            ({"reasoning_effort": "max"}, "xhigh"),
+            ({"reasoning_effort": "minimal"}, "low"),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, "off"),
+        ):
+            with self.subTest(fields=fields):
+                request = {**body, **fields}
+                rendered = app.apply_template(request, deadline=fixtures.FOREVER)
+                self.assertIn(f"Reasoning effort is set to {effort}.", rendered)
+                suffix = "<|im_start|>assistant\n<think>"
+                if effort == "off":
+                    suffix += "</think>"
+                self.assertTrue(rendered.endswith(suffix), rendered)
+                job = app.prepare(request, deadline=fixtures.FOREVER)
+                self.assertEqual(job.thinking, effort != "off")
+                self.assertEqual(
+                    job.prompt_tokens[-job.generation_prompt_tokens :],
+                    app.tokenizer(suffix, add_special_tokens=False)["input_ids"],
+                )
+
+    def test_official_template_renders_xml_and_independent_tool_turns(self):
+        app = self.frontend()
+        rendered = app.apply_template(
+            {"model": "test-model", "messages": AGENT_TURNS, "tools": TOOLS},
+            deadline=fixtures.FOREVER,
+        )
+        self.assertIn(
+            "<tool_call>\n<function=read_file>\n<parameter=path>\nt.py\n"
+            "</parameter>\n</function>\n</tool_call>",
+            rendered,
+        )
+        result = "<|im_start|>tool\ndef test(): ...\n<|im_end|>"
+        self.assertIn(result, rendered)
+        self.assertNotIn("<tool_response>", rendered)
+        self.assertEqual(app.chat_templates.select(None).later_system, NATIVE)
+        self.assertLess(rendered.index(result), rendered.index("Approval mode changed"))
+        self.assertLess(
+            rendered.index("Approval mode changed"), rendered.index("Continue")
+        )
+
+    def test_shared_prompt_head_ends_before_user_or_tool_role(self):
+        app = self.frontend()
+        system = {"role": "system", "content": "Shared agent instructions"}
+        for role in ("user", "tool"):
+            with self.subTest(role=role):
+                bodies = [
+                    {
+                        "model": "test-model",
+                        "messages": [
+                            system,
+                            {"role": role, "content": text},
+                            {"role": "user", "content": "Continue"},
+                        ],
+                        "tools": TOOLS,
+                    }
+                    for text in ("First conversation", "Another conversation")
+                ]
+                jobs = [app.prepare(body, deadline=fixtures.FOREVER) for body in bodies]
+                rendered = app.apply_template(bodies[0], deadline=fixtures.FOREVER)
+                prefix = rendered[: rendered.index(f"<|im_start|>{role}")]
+                expected = len(
+                    app.tokenizer(prefix, add_special_tokens=False)["input_ids"]
+                )
+                self.assertGreater(expected, 0)
+                self.assertEqual(
+                    [job.head_tokens for job in jobs], [expected, expected]
+                )
+                self.assertEqual(
+                    jobs[0].prompt_tokens[:expected], jobs[1].prompt_tokens[:expected]
+                )
 
 
 class ChatTemplateProbeTests(unittest.TestCase):

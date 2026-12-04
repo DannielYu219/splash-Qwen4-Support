@@ -197,8 +197,9 @@ public:
   // `order`, as `windows` column windows of K inputs, window w's N rows after
   // window w - 1's (TensorRows::windows).
   void quantized(const std::string &name, uint64_t rows, uint64_t columns, RowOrder order = {},
-                 uint32_t windows = 1) {
-    const GgufTensor *tensor = find(name, quantizedType);
+                 uint32_t windows = 1, const std::string &merged = {}, uint64_t first = 0, uint64_t total = 0) {
+    const auto part = findRows(name, quantizedType, rows, windows * columns, merged, first, total);
+    const GgufTensor *tensor = part ? &*part : nullptr;
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != windows * columns)
       throw GgufError("unexpected shape for " + name);
@@ -303,10 +304,12 @@ public:
   // F16 is a float tensor too: a float segment reads the input unrotated
   // (requireRotation), as Prism's BF16 alpha/beta need, and leaves the GDN
   // input projection on Apple9's register tile, which takes no F16.
-  void alphaBeta(const std::string &betaName, const std::string &alphaName) {
-    const GgufTensor *beta = find(betaName, alphaBetaType), *alpha = find(alphaName, alphaBetaType);
-    if (!beta || !alpha) return;
+  void alphaBeta(const std::string &betaName, const std::string &alphaName, const std::string &merged = {}) {
     const uint32_t heads = geometry_.gdnValueHeads, hidden = geometry_.hiddenSize;
+    const auto betaPart = findRows(betaName, alphaBetaType, heads, hidden, merged, 0, 2ull * heads);
+    const auto alphaPart = findRows(alphaName, alphaBetaType, heads, hidden, merged, heads, 2ull * heads);
+    const GgufTensor *beta = betaPart ? &*betaPart : nullptr, *alpha = alphaPart ? &*alphaPart : nullptr;
+    if (!beta || !alpha) return;
     for (const GgufTensor *t : {beta, alpha})
       if (t->rows() != heads || t->columns() != hidden)
         throw GgufError("alpha/beta must be [" + std::to_string(heads) + ", hidden]: " + t->name);
@@ -440,8 +443,10 @@ public:
   // hyper-connections' injection weights and the MoE shared-expert scalar
   // gate, which the select kernel reads). withDescriptor makes it a float
   // tensor a projection or the MoE block reads, else it is its rows alone.
-  void floatRows(const std::string &name, uint64_t rows, uint64_t columns, bool withDescriptor) {
-    const GgufTensor *tensor = find(name, floatRowType);
+  void floatRows(const std::string &name, uint64_t rows, uint64_t columns, bool withDescriptor,
+                 const std::string &merged = {}, uint64_t first = 0, uint64_t total = 0) {
+    const auto part = findRows(name, floatRowType, rows, columns, merged, first, total);
+    const GgufTensor *tensor = part ? &*part : nullptr;
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected an F32, BF16 or Q8_0 [" + std::to_string(rows) + ", " + std::to_string(columns) +
@@ -485,6 +490,28 @@ private:
     if (tensor && accepted(tensor->type)) return tensor;
     reject(name, tensor);
     return nullptr;
+  }
+
+  // A projection's rows, from its own tensor or a shared-input concatenation.
+  // Slicing stored rows before repacking preserves each part's head order.
+  std::optional<GgufTensor> findRows(const std::string &name, bool (*accepted)(uint32_t), uint64_t rows,
+                                     uint64_t columns, const std::string &merged, uint64_t first,
+                                     uint64_t total) {
+    if (merged.empty() || !file_.find(merged)) {
+      const GgufTensor *tensor = find(name, accepted);
+      return tensor ? std::optional<GgufTensor>(*tensor) : std::nullopt;
+    }
+    const GgufTensor *tensor = find(merged, accepted);
+    if (!tensor) return std::nullopt;
+    if (!total || tensor->rows() != total || tensor->columns() != columns ||
+        first > total || rows > total - first || tensor->bytes % total)
+      throw GgufError("unexpected shape for " + merged);
+    const uint64_t rowBytes = tensor->bytes / total;
+    GgufTensor part = *tensor;
+    part.dims = {columns, rows};
+    part.offset += first * rowBytes;
+    part.bytes = rows * rowBytes;
+    return part;
   }
 
   const GgufTensor *floatVector(const std::string &name, uint64_t elements) {
@@ -603,9 +630,13 @@ void mixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p,
   } else {
     const uint32_t valueRows = g.gdnValueHeads * g.gdnHeadDimension;
     const uint32_t keyRows = g.convolutionDimension - valueRows; // q and k
-    b.quantized(p + "attn_qkv.weight", g.convolutionDimension, g.hiddenSize, b.grouped(keyRows, g.gdnHeadDimension));
-    b.quantized(p + "attn_gate.weight", valueRows, g.hiddenSize, b.grouped(0, g.gdnHeadDimension));
-    b.alphaBeta(p + "ssm_beta.weight", p + "ssm_alpha.weight");
+    const std::string merged = p + "attn_qkv_gate.weight";
+    const uint64_t total = uint64_t{g.convolutionDimension} + valueRows;
+    b.quantized(p + "attn_qkv.weight", g.convolutionDimension, g.hiddenSize, b.grouped(keyRows, g.gdnHeadDimension),
+                1, merged, 0, total);
+    b.quantized(p + "attn_gate.weight", valueRows, g.hiddenSize, b.grouped(0, g.gdnHeadDimension),
+                1, merged, g.convolutionDimension, total);
+    b.alphaBeta(p + "ssm_beta.weight", p + "ssm_alpha.weight", p + "ssm_beta_alpha.weight");
     b.convolution(p + "ssm_conv1d.weight", keyRows);
     b.headVector(p + "ssm_a", Conversion::None);
     b.headVector(p + "ssm_dt.bias", Conversion::NarrowToBfloat16);
@@ -639,9 +670,12 @@ void ffnImage(Builder &b, const QwenTargetDimensions &g, const std::string &p, u
 void hyperImage(Builder &b, const QwenTargetDimensions &g, const std::string &stem, bool inject) {
   const uint64_t streams = g.streamWidth();
   b.floatNorm(stem + "_norm.weight", streams);
-  b.quantized(stem + "_down.weight", g.hyperRank, streams);
+  const std::string merged = inject ? stem + "_down_inject.weight" : "";
+  const uint64_t total = uint64_t{g.hyperRank} + g.hyperConnections;
+  b.quantized(stem + "_down.weight", g.hyperRank, streams, {}, 1, merged, 0, total);
   b.quantized(stem + "_up.weight", streams, g.hyperRank);
-  if (inject) b.floatRows(stem + "_inject.weight", g.hyperConnections, streams, false);
+  if (inject) b.floatRows(stem + "_inject.weight", g.hyperConnections, streams, false,
+                           merged, g.hyperRank, total);
 }
 
 // What a family's GGUFs hold beside the mixers and FFNs every family's layers

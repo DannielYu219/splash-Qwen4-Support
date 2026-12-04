@@ -45,6 +45,7 @@ from server.chat_format import (
     INKLING2,
     INKLING2_JSON,
     QWEN,
+    QWEN4,
     QWEN_XML,
     ToolCallSyntax,
 )
@@ -269,6 +270,34 @@ def split(text, size, chat_format, thinking=False, tool_calls=True):
         "".join(value for kind, value in parts if kind == "content"),
         splitter.reasoning,
     )
+
+
+class Qwen4FormatTests(unittest.TestCase):
+    def test_qwen4_reuses_qwen_tokens_xml_and_reasoning_with_a_tool_role(self):
+        self.assertEqual(replace(QWEN4, turn_openings=QWEN.turn_openings), QWEN)
+        self.assertIn("<|im_start|>tool", QWEN4.turn_openings)
+        self.assertNotIn("<|im_start|>tool", QWEN.turn_openings)
+        self.assertIs(QWEN4.call_syntax, QWEN_XML)
+
+    def test_xml_calls_end_reasoning_and_parse_at_every_chunk_boundary(self):
+        arguments = {"city": "São Paulo", "days": 3, "detail": {"units": "metric"}}
+        call = qwen_call("weather", arguments)
+        policy = tool_policy(SCHEMAS)
+        for size in range(1, len(call) + 1):
+            with self.subTest(size=size):
+                reasoning, answer, thinking = split(
+                    "Plan." + call, size, QWEN4, thinking=True
+                )
+                self.assertEqual((reasoning, answer, thinking), ("Plan.", call, False))
+                content, calls, _ = project(
+                    answer, policy, "x", False, size, syntax=QWEN4.call_syntax
+                )
+                self.assertEqual(content, "")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["function"]["name"], "weather")
+                self.assertEqual(
+                    json.loads(calls[0]["function"]["arguments"]), arguments
+                )
 
 
 class GlmArgumentReadingTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 #pragma once
 
-// Qwen3.8-Flash-Next (GGUF architecture qwen4exp, model type qwen4_exp): the
+// Qwen3.8-Flash-Next and Qwen4-35B-A3B (GGUF architecture qwen4exp): the
 // Qwen3.5 hybrid of GDN and gated full attention with a sparse MoE FFN, and
 // three additions.
 //  - Hyper-connections replace every norm: the residual is hyperConnections
@@ -94,8 +94,53 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
                           .pleHeadDimension = 160,
                           .pleConvolutionTaps = 4},
                          "Qwen3.8-Flash-Next"} {}
+  // Another family of the same architecture.
+  constexpr explicit Qwen4ExpLayout(const QwenHybridLayout &family) : QwenHybridLayout(family) {}
   bool operator==(const Qwen4ExpLayout &) const = default;
 };
+
+// Qwen4's smaller open-weight family, with a native million-token window.
+inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
+    QwenHybridLayout{{.nativeContextTokens = 1'048'576,
+                      .layers = 40,
+                      .hiddenSize = 2048,
+                      .vocabularySize = 248320,
+                      // qkv 8192 | z 4096 | beta, alpha 64: whole 64-column tiles.
+                      .packedGdnWidth = 12352,
+                      .packedFullWidth = 9216,
+                      .convolutionDimension = 8192,
+                      .gdnKeyHeads = 16,
+                      .gdnValueHeads = 32,
+                      .gdnHeadDimension = 128,
+                      .gdnSigmoidGate = true,
+                      .attentionWidth = 4096,
+                      .attentionQueryHeads = 16,
+                      .attentionKvHeads = 2,
+                      .attentionHeadDimension = 256,
+                      .float32NormsOnly = true,
+                      .attentionNormMean = 1.490F,
+                      .rotaryPairs = SPLASH_TARGET_ROPE_PAIRS,
+                      .rotaryTheta = 10'000'000.0F,
+                      .fullAttentionPeriod = 4,
+                      .maskToken = 248077,
+                      .stopTokens = {248044, 248046},
+                      .draftVocabulary = kQwenDraftVocabulary,
+                      .ffnKind = QwenFfnKind::SparseMoe,
+                      .experts = 256,
+                      .expertsPerToken = 8,
+                      .expertIntermediateSize = 512,
+                      .hyperConnections = 4,
+                      .hyperRank = 256,
+                      .indexerHeads = 4,
+                      .indexerHeadDimension = 128,
+                      .indexerTopBlocks = 512,
+                      .indexerBlockTokens = 4,
+                      .pleLayer = 1,
+                      .pleNgram = 3,
+                      .pleHeadsPerNgram = 8,
+                      .pleHeadDimension = 128,
+                      .pleConvolutionTaps = 4},
+                     "Qwen4-35B-A3B"}};
 
 // The family's kernels are compiled for its shape: the hyper-connection norm's
 // streams and width, the n-gram hash's n-grams and heads, and the QSA
@@ -103,6 +148,9 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
 static_assert(Qwen4ExpLayout{}.hyperConnections == HYPER_CONNECTION_MAXIMUM_STREAMS &&
                   Qwen4ExpLayout{}.hiddenSize == HYPER_CONNECTION_NORM_HIDDEN,
               "the hyper-connection norm kernels are compiled for Flash-Next's streams");
+static_assert(kQwen4_35BLayout.hyperConnections == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+                  kQwen4_35BLayout.hiddenSize == HYPER_CONNECTION_NORM_HIDDEN_QWEN4,
+              "the hyper-connection norm kernels are compiled for Qwen4's streams");
 static_assert(Qwen4ExpLayout{}.pleNgram <= NGRAM_EMBEDDING_MAXIMUM_NGRAM &&
                   Qwen4ExpLayout{}.pleHeads() <= NGRAM_EMBEDDING_MAXIMUM_HEADS,
               "the n-gram hash holds Flash-Next's n-grams and heads");

@@ -167,6 +167,27 @@ void testFamilies(const std::filesystem::path &fixtures) {
   otherBlocks.capabilities.sparseKv->blockTokens = 8;
   otherBlocks.capabilities.sparseKv->denseHistoryTokens = 4'096;
   require(!otherBlocks.valid(), "a target whose blocks are not the attention kernels' was valid");
+  const SourceModel qwen4 = mlxModel(fixtures, "qwen4-35b-a3b")
+                                .with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  const auto qwen4Descriptor = inspect(qwen4);
+  require(qwen4Descriptor.target == model::TargetLayout{model::kQwen4_35BLayout} &&
+              qwen4Descriptor.family() == "Qwen4-35B-A3B" && qwen4Descriptor.valid() &&
+              qwen4Descriptor.draft == test::qwen4Draft() &&
+              qwen4Descriptor.capabilities.maximumContextTokens == 1'048'576 &&
+              qwen4Descriptor.targetKvLayout.attentionLayers == 10 &&
+              qwen4Descriptor.stateLayout.target.auxiliaryBytes ==
+                  model::kQwen4_35BLayout.pleHistoryBytes() + model::kQwen4_35BLayout.indexerPendingBytes(),
+          "Qwen4's target, native window, draft or cache layouts differ from its release");
+  require(inspect(qwen4.with(&SourceModel::record, R"("none")", R"("safetensors")")).vision.outputHiddenSize == 2048,
+          "Qwen4's vision tower projects into another hidden width");
+  refuses(qwen4.with(&SourceModel::draft, R"("num_target_layers": null)", R"("num_target_layers": "40")"),
+          "draft config num_target_layers must be a number", "a draft's non-numeric target count was accepted");
+  refuses(qwen4.with(&SourceModel::draft, R"("final_logit_softcapping": null)", R"("final_logit_softcapping": 1)"),
+          "final_logit_softcapping mismatch", "a draft's incompatible softcap was accepted");
+  refuses(qwen4.with(&SourceModel::draft, R"("is_causal": true)", R"("is_causal": 1)"),
+          "is_causal must be true", "a numeric causal flag was accepted");
+  refuses(qwen4.with(&SourceModel::draft, R"("num_attention_heads": 16)", R"("num_attention_heads": 8)"),
+          "unsupported compiled draft attention shape", "a draft of uncompiled query heads was accepted");
   // A draft states its own layers, intermediate size, rotary base and the
   // target layers it reads.
   constexpr std::array<uint32_t, 6> ownLayers{5, 19, 33, 47, 61, 63};
@@ -285,7 +306,7 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
            {&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": -1)",
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
-            "draft config num_attention_heads mismatch: checkpoint 16, runtime 32"},
+            "unsupported compiled draft attention shape"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",
@@ -825,6 +846,26 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
           "Qwen3.8-Flash-Next's MLX config was not found to be its family");
   rejects([&] { static_cast<void>(check("mlx-affine", "none", flashConfig, std::nullopt, std::nullopt)); },
           "text config", "Qwen3.8-Flash-Next's GGUF config was accepted as an MLX checkpoint's");
+  // The smaller Qwen4 shares the GGUF architecture, but has its own sizes,
+  // native context and RadixArk's causal 16-query/2-KV-head draft.
+  const auto qwen4 = mlxModel(fixtures, "qwen4-35b-a3b");
+  const GgufHeaders qwen4Headers = ggufHeaders(model::kQwen4_35BLayout);
+  const std::string qwen4Gguf = replaced(qwen4.config, "qwen4_moe_text", "qwen4_exp_text");
+  require(check("gguf", "none", qwen4Gguf, qwen4Headers, qwen4.draft) == "Qwen4-35B-A3B" &&
+              check("gguf", "none", qwen4Gguf, qwen4Headers, std::nullopt) == "Qwen4-35B-A3B" &&
+              check("gguf", "none", qwen4.config, qwen4Headers, qwen4.draft) == "Qwen4-35B-A3B",
+          "Qwen4's shared GGUF architecture or Transformers type was not recognized");
+  const std::string &qwen4Mlx = qwen4.config;
+  require(check("mlx-affine", "safetensors", qwen4Mlx, std::nullopt, qwen4.draft) == "Qwen4-35B-A3B",
+          "Qwen4's MLX configuration or vision tower was not recognized");
+  rejects([&] { static_cast<void>(check("mlx-affine", "none",
+                                       replaced(qwen4Mlx, R"("hc_lowrank": 256)", R"("hc_lowrank": 320)"),
+                                       std::nullopt, qwen4.draft)); },
+          "hc_lowrank mismatch", "Qwen4 accepted another family's hyper-connection rank");
+  rejects([&] { static_cast<void>(check("gguf", "none", qwen4Gguf,
+                                       qwen4Headers.with(test_gguf::uint32Key("qwen4exp.ssm.time_step_rank", 48)),
+                                       qwen4.draft)); },
+          "ssm.time_step_rank", "Qwen4 accepted another GDN head count");
   // Its scalars and its arrays, each layer's QSA compress ratio and the PLE
   // layer, are the planner's.
   std::vector<int32_t> ratios(48, 0);

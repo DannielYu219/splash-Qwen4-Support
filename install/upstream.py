@@ -524,7 +524,12 @@ def gguf_target(repo, names, scratch, *, projector=None):
 def mlx_target(repo, language_only):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's."""
-    required = {"config.json", "tokenizer.json", "tokenizer_config.json"}
+    # Online, cached and local targets select one directory in one snapshot;
+    # a root tokenizer.json wins, and sidecars never cross directories.
+    prefix = "" if "tokenizer.json" in repo.files else "tokenizer-compat/"
+    required = {"config.json"} | {
+        prefix + name for name in ("tokenizer.json", "tokenizer_config.json")
+    }
     missing = sorted(required - repo.files)
     processor = any(n in repo.files for n in PROCESSOR_FILES)
 
@@ -549,7 +554,11 @@ def mlx_target(repo, language_only):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
-    files |= {"tokenizer/" + n: n for n in TOKENIZER_FILES if n in repo.files}
+    files |= {
+        "tokenizer/" + name: prefix + name
+        for name in TOKENIZER_FILES
+        if prefix + name in repo.files
+    }
     # The target's shards: those holding a tensor other than the tower's. A
     # tower in a shard of its own is not the target's (an OptiQ checkpoint
     # keeps it in a subdirectory).

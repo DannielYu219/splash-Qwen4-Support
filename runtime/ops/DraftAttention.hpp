@@ -17,6 +17,8 @@ struct DraftAttentionShape final {
   uint32_t queryHeads = 0;
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
+  // Mask the current proposal rows causally; history always uses the window.
+  bool causal = false;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -86,8 +88,10 @@ struct DraftDecodeAttentionBuffers final {
 
 class DraftAttention final {
 public:
-  // `lanes` lanes' plan whose attention core splits each (lane, KV head)'s
-  // history `splits` ways (1 to SPLASH_DRAFT_ATTENTION_MOST_SPLITS).
+  // Compiled shapes: 32 query / 8 KV heads bidirectionally, or 16 / 2 causally,
+  // both with 128 dimensions per head and any whole convolution-group width.
+  // `lanes` lanes' plan splits each (lane, KV head)'s history `splits` ways
+  // (1 to SPLASH_DRAFT_ATTENTION_MOST_SPLITS).
   [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits);
 
   static void addConvolution(metal::CommandGraph &graph,

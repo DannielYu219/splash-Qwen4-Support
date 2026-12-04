@@ -777,6 +777,10 @@ GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_vh64_f32, 16, 64, 128, 12288, 20
 // GGUFs and its MLX images (model/SafetensorsImage.hpp float32Norms).
 GDN_DECODE_ENTRY(verify_gdn_fused_p16512_f32, 16, 48, 128, 10240, 16512, float)
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_p16512_f32, 16, 48, 128, 10240, 16512, gguf_sg::Table16, float)
+// Qwen4-35B-A3B (12352-column rows), with F32 norms. The entry macros
+// include Table16, bf16 recurrent state and full verify-block variants.
+GDN_DECODE_ENTRY(verify_gdn_fused_p12352_f32, 16, 32, 128, 8192, 12352, float)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_p12352_f32, 16, 32, 128, 8192, 12352, gguf_sg::Table16, float)
 
 // The fold of a step's rows alone (GDN::addFold), over an fp32 state and, as
 // Name_bf16_state, a bf16 one. It reads no packed rows, so shapes of one head

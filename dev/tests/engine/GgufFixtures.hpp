@@ -509,6 +509,43 @@ inline std::vector<Tensor> withFusedGateUp(std::vector<Tensor> tensors, uint32_t
   return tensors;
 }
 
+// Qwen4 and Flash-Next GGUFs merge projections that read one shared input.
+// The converter writes each part's whole rows in the merged tensor.
+inline std::vector<Tensor> withFusedQwen4Inputs(std::vector<Tensor> tensors, const model::QwenTargetDimensions &g) {
+  const auto merge = [&](const std::string &destination, const std::vector<std::string> &sources) {
+    std::vector<uint64_t> dims;
+    std::vector<uint8_t> bytes;
+    uint64_t rows = 0;
+    uint32_t type = 0;
+    for (const std::string &name : sources) {
+      const Tensor &source = tensorNamed(tensors, name);
+      if (!dims.empty() && (source.dims.front() != dims.front() || source.type != type))
+        throw std::invalid_argument("shared-input projections differ in shape or format");
+      dims = source.dims;
+      type = source.type;
+      rows += source.dims.size() > 1 ? source.dims[1] : 1;
+      bytes.insert(bytes.end(), source.data.begin(), source.data.end());
+    }
+    dims.resize(2);
+    dims[1] = rows;
+    std::erase_if(tensors, [&](const Tensor &source) {
+      return std::find(sources.begin(), sources.end(), source.name) != sources.end();
+    });
+    tensors.push_back({destination, std::move(dims), type, std::move(bytes)});
+  };
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    if (!g.isFullAttentionLayer(layer)) {
+      merge(p + "attn_qkv_gate.weight", {p + "attn_qkv.weight", p + "attn_gate.weight"});
+      merge(p + "ssm_beta_alpha.weight", {p + "ssm_beta.weight", p + "ssm_alpha.weight"});
+    }
+    for (const char *stem : {"hc_attn", "hc_ffn"})
+      merge(p + stem + std::string("_down_inject.weight"),
+            {p + stem + "_down.weight", p + stem + "_inject.weight"});
+  }
+  return tensors;
+}
+
 // The architecture metadata a GGUF of the geometry declares: with
 // hyper-connected streams their keys, with a QSA indexer its keys and each
 // layer's compress ratio, with a PLE embedding its keys and layer, with GDN

@@ -306,6 +306,8 @@ GDN_PREPARE_PREFILL_ENTRY(prefill_gdn_prepare_vh32, 16, 32, 128, 8192, 12544)
 GDN_PREPARE_PREFILL_ENTRY(prefill_gdn_prepare_vh64, 16, 64, 128, 12288, 20736)
 // Qwen3.8-Flash-Next packs the 48-head rows to 16512 columns.
 GDN_PREPARE_PREFILL_ENTRY(prefill_gdn_prepare_p16512, 16, 48, 128, 10240, 16512)
+// Qwen4-35B-A3B packs the 32-head rows to 12352 columns.
+GDN_PREPARE_PREFILL_ENTRY(prefill_gdn_prepare_p12352, 16, 32, 128, 8192, 12352)
 #undef GDN_PREPARE_PREFILL_ENTRY
 
 // W: the norm weights' stored type (float: a GGUF's F32 norms, _f32).
@@ -339,4 +341,6 @@ GDN_GATE_PREFILL_ENTRY(prefill_gdn_gate_vh64_f32, 16, 64, 128, 12288, 20736,
 // Qwen3.8-Flash-Next's norms load as F32 from its GGUFs and its MLX images
 // (model/SafetensorsImage.hpp float32Norms).
 GDN_GATE_PREFILL_ENTRY(prefill_gdn_gate_p16512_f32, 16, 48, 128, 10240, 16512, float)
+// Qwen4-35B-A3B also stores its norm as F32.
+GDN_GATE_PREFILL_ENTRY(prefill_gdn_gate_p12352_f32, 16, 32, 128, 8192, 12352, float)
 #undef GDN_GATE_PREFILL_ENTRY

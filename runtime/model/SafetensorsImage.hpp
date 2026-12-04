@@ -81,8 +81,9 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // (mlx-community/Qwen3.6-35B-A3B-4bit); Qwen3.5-122B-A10B 1.414
 // (ornith-ai/Ornith-1.5-122B-MLX-4bit, a fine-tune of it);
 // Qwen3.8-Flash-Next 1.454 (mlx-community/Qwen3.8-Flash-Next-OptiQ-2bit;
-// mlx-community/Qwen3.8-Flash-Next-4bit 0.454 below); Flint 1.707
-// (mlx-community/flint-mixed-3-4bit). Reads two tensors a full-attention
+// mlx-community/Qwen3.8-Flash-Next-4bit 0.454 below); Qwen4-35B-A3B 1.490
+// (20 q/k norm tensors from its GGUF); Flint 1.707 (mlx-community/flint-mixed-3-4bit).
+// Reads two tensors a full-attention
 // layer: a loader decides it once and plans with the answer.
 [[nodiscard]] NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry);
 

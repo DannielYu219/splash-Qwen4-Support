@@ -79,6 +79,8 @@ ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g12_f32, 24, 2, 256, 32, true, float, true)
+// Qwen4-35B-A3B's selected blocks also store token-major values and F32 norms.
+ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
 ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
 // Four KV heads of 128 dimensions without an output gate, their whole heads

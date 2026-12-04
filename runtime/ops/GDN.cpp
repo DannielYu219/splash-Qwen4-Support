@@ -48,6 +48,8 @@ struct CompiledGdn final {
 constexpr std::array kCompiledGdn{
     CompiledGdn{{16, 48, 128, 10240, 16640}, "", ""},
     CompiledGdn{{16, 32, 128, 8192, 12544}, "_vh32", "_vh32"},
+    // Qwen4-35B-A3B's packed rows; its scan and fold share the 32-head layout.
+    CompiledGdn{{16, 32, 128, 8192, 12352}, "_p12352", "_vh32"},
     // Qwen3.8-Flash-Next's 48 value heads, whose packed rows are 16512 columns wide.
     CompiledGdn{{16, 48, 128, 10240, 16512}, "_p16512", ""},
     CompiledGdn{{16, 64, 128, 12288, 20736}, "_vh64", "_vh64"},

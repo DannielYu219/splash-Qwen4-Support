@@ -8,11 +8,11 @@
 #include <stdint.h>
 #endif
 
-// The draft attention the kernels are compiled for, the only one
-// ops::DraftAttention accepts: 32 query heads over 8 KV heads of 128
-// dimensions, so a q|k|v row holds 6144 values and an attention row 4096.
-// The attention core runs a KV head's four query heads over the eight query
-// rows together, as 32 attention rows.
+// The original bidirectional draft: 32 query heads over 8 KV heads of 128
+// dimensions, a q|k|v row of 6144 values and an attention row of 4096.
+// The causal specialization (_kv2_g8) uses 16 query heads over 2 KV heads,
+// q|k|v width 2560 and attention width 2048. These defaults keep the original
+// kernel names and geometry; templates specialize the second geometry.
 #define SPLASH_DRAFT_QUERY_HEADS 32u
 #define SPLASH_DRAFT_KV_HEADS 8u
 #define SPLASH_DRAFT_HEAD_DIMENSION 128u
@@ -23,6 +23,18 @@
    2u * SPLASH_DRAFT_KV_HEADS * SPLASH_DRAFT_HEAD_DIMENSION)
 #define SPLASH_DRAFT_ATTENTION_ROWS                                            \
   (SPLASH_DRAFT_QUERY_HEADS / SPLASH_DRAFT_KV_HEADS * SPLASH_DRAFT_QUERY_ROWS)
+
+#ifdef __METAL_VERSION__
+template <uint QueryHeads, uint KvHeads> struct DraftAttentionGeometry {
+  enum : uint {
+    QHeads = QueryHeads, KVHeads = KvHeads,
+    HeadDim = SPLASH_DRAFT_HEAD_DIMENSION,
+    Attention = QHeads * HeadDim,
+    Packed = Attention + 2 * KVHeads * HeadDim,
+    GroupRows = QHeads / KVHeads * SPLASH_DRAFT_QUERY_ROWS
+  };
+};
+#endif
 
 // The dynamic convolutions of a draft layer (draft_conv), each run in two
 // stages, before its attention or MLP and after it with the residual: a

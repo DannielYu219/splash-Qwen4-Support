@@ -77,6 +77,13 @@ automatically:
 | Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | `mlx-community/flint-mixed-3-4bit` |
 | Inkling-2-Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `mlx-community/Inkling-2-Mini-4bit` |
 
+Qwen4-35B-A3B also loads from
+`ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M` and MLX quantized conversions, with
+`RadixArk/Qwen4-35B-A3B-Dflash2` selected automatically. Its native context
+window is 1,048,576 tokens. Its PLE n-gram table streams from the SSD by
+default; [PLE table streaming](docs/server.md#ple-table-streaming) describes
+the `--ple-memory` controls.
+
 Unsloth GGUF variants span **1–8 bits**, including mixed-precision UD formats
 up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
 not supported: the installer refuses a GGUF whose projections and experts are

@@ -45,7 +45,8 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                               HyperShape shape, uint32_t rows) {
   requireShape(shape);
-  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || shape.hidden != HYPER_CONNECTION_NORM_HIDDEN)
+  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS ||
+      (shape.hidden != HYPER_CONNECTION_NORM_HIDDEN && shape.hidden != HYPER_CONNECTION_NORM_HIDDEN_QWEN4))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
   if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
   const bool injects = static_cast<bool>(inject);
@@ -62,8 +63,9 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
   // An injecting mix of decode's few rows runs a threadgroup of a quarter per
   // stream each, the rest one of kThreads (kernels/shared/hyper_connection.metal).
   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-  graph.add(quarters ? "hyper_connection_norm_quarters" : "hyper_connection_norm_loaded", std::move(bindings),
-            hyperParams(shape, rows, injects), {rows, 1, 1},
+  const std::string suffix = shape.hidden == HYPER_CONNECTION_NORM_HIDDEN_QWEN4 ? "_h2048" : "";
+  graph.add(std::string(quarters ? "hyper_connection_norm_quarters" : "hyper_connection_norm_loaded") + suffix,
+            std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1},
             {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
 }
 

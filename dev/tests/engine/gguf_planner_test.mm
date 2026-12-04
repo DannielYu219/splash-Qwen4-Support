@@ -1271,6 +1271,40 @@ bool samePlannedImages(const std::vector<model::gguf::Image> &left, const std::v
   return true;
 }
 
+// Qwen4's llama.cpp GGUF stores the recurrent q/k/v and gate, beta/alpha,
+// and each hyper-connection down projection with its injection weights fused.
+void checkQwen4FusedInputs(const std::filesystem::path &directory) {
+  model::QwenTargetDimensions g = qwen4ExpGeometry();
+  g.gdnSigmoidGate = true;
+  TensorTypes types = qwen4ExpTypes();
+  for (const char *name : {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_beta.weight",
+                           "blk.0.ssm_alpha.weight", "blk.0.hc_attn_down.weight", "blk.0.hc_attn_inject.weight",
+                           "blk.0.hc_ffn_down.weight", "blk.0.hc_ffn_inject.weight", "blk.1.hc_attn_down.weight",
+                           "blk.1.hc_attn_inject.weight", "blk.1.hc_ffn_down.weight", "blk.1.hc_ffn_inject.weight",
+                           "blk.0.hc_attn_up.weight", "blk.0.hc_ffn_up.weight", "blk.1.hc_attn_up.weight",
+                           "blk.1.hc_ffn_up.weight", "output_hc_down.weight", "output_hc_up.weight"})
+    types[name] = kQ8_0;
+  std::vector<Tensor> separate = targetTensors(g, types);
+  randomize(separate, 1700);
+  const std::vector<Tensor> fused = withFusedQwen4Inputs(separate, g);
+  const auto splitPath = directory / "qwen4-split-inputs.gguf";
+  const auto fusedPath = directory / "qwen4-fused-inputs.gguf";
+  writeGguf(splitPath, separate, g);
+  writeGguf(fusedPath, fused, g);
+  model::WeightSource splitSource(splitPath), fusedSource(fusedPath);
+  const model::GgufFile splitGguf(splitSource), fusedGguf(fusedSource);
+  const auto split = model::gguf::planImages(splitGguf, architecture(g), g);
+  const auto combined = model::gguf::planImages(fusedGguf, architecture(g), g);
+  check(samePlannedImages(split, combined),
+        "planner slices the fused QKV/gate, beta/alpha and hyper/down/inject tensors into split-weight images");
+  const auto malformedPath = directory / "qwen4-malformed-inputs.gguf";
+  std::vector<Tensor> malformed = fused;
+  tensorNamed(malformed, "blk.0.attn_qkv_gate.weight").dims[1] -= 1;
+  writeGguf(malformedPath, malformed, g);
+  check(names(plan(malformedPath, g), {"unexpected shape for blk.0.attn_qkv_gate.weight"}),
+        "planner refuses an undersized shared-input projection");
+}
+
 // Inkling-2-Mini's GGUF plans an image per weight layer (not per
 // application), then the head's and the embedding's: each layer's queries,
 // gate and relative scores beside its BF16 sink projection as stored (a
@@ -2103,6 +2137,7 @@ int main() {
     guarded("planner on a rotated target", [&] { checkRotation(directory.path()); });
     guarded("planner on a streamed PLE table", [&] { checkPleTableRows(directory.path()); });
     guarded("planner on Flash-Next hyper-connections", [&] { checkHyperConnections(directory.path()); });
+    guarded("planner on fused Qwen4 input projections", [&] { checkQwen4FusedInputs(directory.path()); });
     guarded("planner on Flash-Next's PLE table", [&] { checkPleTable(directory.path()); });
     guarded("planner on a split GGUF", [&] { checkSplit(directory.path()); });
     guarded("planner on Flint", [&] { checkFlint(directory.path()); });

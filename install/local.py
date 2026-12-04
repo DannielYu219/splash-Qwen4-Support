@@ -50,10 +50,10 @@ def prepare_local_model(
     the directory the server loads, an absolute pathlib.Path.
 
     target: a GGUF file, any part of a split GGUF naming all of them, which
-    lie beside it; or a directory whose root holds an MLX model (config.json,
-    tokenizer files and a safetensors checkpoint) or else GGUF targets of
-    one name, the name's whole file before its split parts, beside any
-    vision projector named mmproj.
+    lie beside it; or a directory whose root holds an MLX model (config.json
+    and a safetensors checkpoint, with tokenizer files at the root or in
+    tokenizer-compat/) or else GGUF targets of one name, the name's whole
+    file before its split parts, beside any vision projector named mmproj.
     draft: the directory of a DFlash2 draft (config.json and safetensors
     weights) trained for the target's family. Without one, the draft
     released for the family is taken from the Hugging Face cache

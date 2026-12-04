@@ -1479,6 +1479,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
 void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
               uint32_t blockRows) {
   const std::string what = std::string("tree rows vh") + std::to_string(shape.valueHeads) +
+                           " packed " + std::to_string(shape.packedWidth) + (shape.sigmoidGate ? " sigmoid" : " silu") +
                            (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format)) + " blocks of " +
                            std::to_string(blockRows);
   const Cell cell(shape, format);
@@ -1524,17 +1525,20 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
         require(tapeRow(tree, tree.blocks[lane].tape.stepSlot, layer, path[row]) ==
                     tapeRow(chain, chain.blocks[laneOfChain].tape.stepSlot, layer, row),
                 where + ": a tree row's tape row is not its path's");
-      // Two units, or where a recurrent value cancels, the fp32 error of its
-      // sum relative to its head's largest value: a 512th of it (one value
-      // of a row ran 3.4 units off in 10^6, the rest of its head exact).
+      // Three units cover a neighbouring bf16 recurrent row followed by the
+      // norm's and output's rounding, as checkStep's fp64 reference allows.
+      // Where a sum cancels, allow a 512th of the head's largest value too.
       for (uint32_t head = 0; head < shape.valueHeads; ++head) {
         const uint16_t *got = tree.hiddenRow(lane, path[row], head);
         const uint16_t *expected = chain.hiddenRow(laneOfChain, row, head);
         double largest = 0.0;
         for (uint32_t dim = 0; dim < kHeadDim; ++dim) largest = std::max(largest, std::fabs(double(bf16ToFloat(expected[dim]))));
         for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
-          require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 2.0, 1e-6 + std::ldexp(largest, -9)),
-                  where + ": a tree row's hidden row is not its path's");
+          require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 3.0, 1e-6 + std::ldexp(largest, -9)),
+                  where + ": a tree row's hidden row is not its path's: head " + std::to_string(head) +
+                      " dim " + std::to_string(dim) + " got " + std::to_string(bf16ToFloat(got[dim])) +
+                      " expected " + std::to_string(bf16ToFloat(expected[dim])) +
+                      " head maximum " + std::to_string(largest));
           inexact += got[dim] != expected[dim];
         }
       }

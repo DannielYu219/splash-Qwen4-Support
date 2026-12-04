@@ -474,6 +474,53 @@ class LocalModelTest(unittest.TestCase):
         ):
             self.prepare(target, draft, mmproj=mmproj)
 
+    def test_qwen4_local_compat_tokenizer_and_cached_default_draft(self):
+        family = families.named("Qwen4-35B-A3B")
+        target = mlx_target(self.root / "arbitrary-model-name", family)
+        compat = target / "tokenizer-compat"
+        compat.mkdir()
+        for name in ("tokenizer.json", "tokenizer_config.json"):
+            (target / name).rename(compat / name)
+        template = (
+            Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen4.jinja"
+        )
+        (compat / "chat_template.jinja").write_text(template.read_text())
+        (compat / "special_tokens_map.json").write_text("{}")
+        (compat / "config.json").write_text('{"model_type":"wrong"}')
+        (target / "chat_template.jinja").write_text("stale root template")
+        cached_snapshot(
+            self.cache, family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family)
+        )
+        self.cache_main(family.draft_repo, DRAFT_COMMIT)
+        prepared = self.prepare(target, language_only=True)
+        record = assembly.verify(prepared, full=True)
+        self.assertEqual(record["family"], family.name)
+        self.assertEqual(record["sources"]["draft"]["repo"], family.draft_repo)
+        for name in (
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "special_tokens_map.json",
+        ):
+            self.assertEqual((prepared / "tokenizer" / name).readlink(), compat / name)
+        for name in ("config.json", "tokenizer/config.json"):
+            self.assertEqual((prepared / name).readlink(), target / "config.json")
+        self.assertEqual(self.prepare(target, language_only=True), prepared)
+        # Local selection uses the same root-first rule as Hub snapshots.
+        for name in ("tokenizer.json", "tokenizer_config.json"):
+            (target / name).write_text("{}")
+        root_prepared = self.prepare(target, language_only=True)
+        assembly.verify(root_prepared, full=True)
+        self.assertEqual(
+            (root_prepared / "tokenizer/tokenizer.json").readlink(),
+            target / "tokenizer.json",
+        )
+        self.assertEqual(
+            (root_prepared / "tokenizer/chat_template.jinja").readlink(),
+            target / "chat_template.jinja",
+        )
+        self.assertFalse((root_prepared / "tokenizer/special_tokens_map.json").exists())
+
     def test_a_split_gguf_is_named_by_any_part_or_its_directory(self):
         directory = self.root / "UD-Q4_K_M"
         self.split_gguf(directory, "model-UD-Q4_K_M", 3)

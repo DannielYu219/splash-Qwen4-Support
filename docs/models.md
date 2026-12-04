@@ -78,6 +78,16 @@ An MLX target must declare `quantization` in `config.json` in formats it loads
 ([MLX targets](#mlx-targets)). Every start checks the configuration again.
 Remote Python code is not loaded.
 
+Qwen4-35B-A3B loads from quantized GGUFs, such as
+`ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M`, or MLX quantized checkpoints. Its target
+shares the `qwen4exp` GGUF architecture and `Qwen4Exp` layout with
+Qwen3.8-Flash-Next; the engine identifies the family from the configuration
+and tensor shapes, and the installer pairs it with
+`RadixArk/Qwen4-35B-A3B-Dflash2` automatically.
+Its native window is 1,048,576 tokens, without YaRN. The PLE n-gram table
+streams from the SSD by default with `--ple-memory auto`; `--ple-memory off`
+loads the whole table ([PLE table streaming](server.md#ple-table-streaming)).
+
 ```bash
 splash serve --model mlx-community/Qwen3.6-35B-A3B-4bit
 splash serve --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
@@ -1015,16 +1025,23 @@ launchers configure OpenCode, Hermes and Pi without attachments.
 ## Tokenizer and chat templates
 
 An MLX target's configuration, tokenizer files and chat template come from its
-resolved snapshot. For GGUF, `install/gguf.py` reads the selected file's
-metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
-ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
-come from that file; the supported profiles supply the pre-tokenization
-algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/flint` Flint's three
-splits (digits in runs of up to three, runs of Han and kana, then o200k's
-pattern) without a normalizer, `gpt2/inkling2` o200k's pattern alone without a
-normalizer, its BPE taking a piece its vocabulary holds whole as that token
-before any merge (`ignore_merges`), each before byte-level BPE, as the
-release's own tokenizer.json has them. Unknown profiles, malformed metadata
+resolved snapshot. A root `tokenizer.json` selects all tokenizer sidecars at
+the root. Otherwise they all come from `tokenizer-compat/` in that same
+snapshot, including `tokenizer_config.json` and `chat_template.jinja`, and
+map into the assembly's `tokenizer/` directory. Files from the two tokenizer
+directories are never mixed; the model's `config.json` stays at the root.
+Online installs, offline rebuilds and local preparation use the same rule.
+For GGUF, `install/gguf.py` reads the selected file's metadata without mapping
+or decoding weight tensors. Vocabulary IDs, BPE merge ranks,
+control/user-defined token types, BOS/EOS/padding IDs and template text come
+from that file; the supported profiles supply the pre-tokenization
+algorithms: `gpt2/qwen35` NFC and Qwen's split; `gpt2/qwen4` the same split,
+without normalization, taking whole vocabulary pieces before BPE merges
+(`ignore_merges=true`); `gpt2/flint` Flint's three splits (digits in runs of up
+to three, runs of Han and kana, then o200k's pattern) without a normalizer;
+and `gpt2/inkling2` o200k's pattern alone without a normalizer and with
+`ignore_merges=true`. Each precedes byte-level BPE, as the release's own
+tokenizer.json states. Unknown profiles, malformed metadata
 and automatic BOS/EOS insertion are rejected, with no cross-repository
 fallback; GGUF sidecar tokenizer/config files do not override embedded metadata.
 Model geometry is translated from the same metadata, subtracting any declared

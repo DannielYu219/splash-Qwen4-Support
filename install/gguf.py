@@ -190,6 +190,9 @@ INKLING2_PATTERN = (
 # (ignore_merges), as o200k's does and Inkling 2's tokenizer.json states.
 TOKENIZER_PROFILES = {
     "qwen35": ((QWEN35_PATTERN,), True, False),
+    # Qwen4's tokenizer-compat/tokenizer.json keeps the same split, without
+    # normalization, and takes whole vocabulary pieces before BPE merges.
+    "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
 }

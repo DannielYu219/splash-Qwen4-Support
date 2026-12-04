@@ -1,5 +1,6 @@
 #include "TestChecks.hpp"
 #include "model/Model.hpp"
+#include "model/DFlashDraft.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
 
@@ -299,6 +300,38 @@ void testRestoresDraftStateFlag() {
     require(!plan.restoresDraftState, "cold plan claimed a restored draft ring");
 }
 
+// Qwen4's two-head rings shrink independently of its context rows. Cached
+// states retain the same 2048-wide context window used to rebuild all five
+// layers, and context planning still captures a full sliding window.
+void testCausalDraftLayout() {
+  constexpr model::DFlashDraftLayout causal{
+      .layers = 5, .hiddenSize = 2048, .vocabularySize = 248320,
+      .dynamicSize = 512, .qkvSize = 2560, .attentionSize = 2048,
+      .intermediateSize = 6144, .attentionHeadDimension = 128,
+      .rotaryTheta = 10000000.0F, .selectorRank = 256, .kvHeads = 2, .causal = true,
+      .targetLayers = {19, 23, 27, 31, 35}, .targetLayerCount = 5};
+  constexpr auto shape = causal.attentionShape();
+  static_assert(shape.causal && shape.queryHeads == 16 && shape.kvHeads == 2 &&
+                shape.qkvSize == 2560 && shape.attentionSize == 2048);
+  static_assert(causal.targetHiddenSize() == 10240 && causal.contextKvSize() == 512);
+  constexpr auto state = causal.stateLayout();
+  constexpr model::DraftStateLayout original{5, 8, 128, 2048};
+  require(state.valid() && state.tensorBytes() == 1048576 && state.ringBytes() == 10485760 &&
+              original.ringBytes() == 4 * state.ringBytes() &&
+              state.windowBytes() == 2359296 && state.windowBytes() == original.windowBytes(),
+          "causal draft rings or context window have the wrong extents");
+  for (const uint32_t length : {0U, 1U, 2047U, 2048U, 2049U, 6143U}) {
+    const auto plan = activePlan(0, length);
+    const uint32_t rows = std::min(length, 2048U);
+    require(draftContextRows(plan) == rows,
+            "two-head draft changed the retained context window");
+    if (rows)
+      require(plan.captureSpans.back().begin == length - rows &&
+                  plan.captureSpans.back().end == length,
+              "causal draft capture discarded required history rows");
+  }
+}
+
 void testInvalidInputs() {
   const auto plan = activePlan(0, 4096);
   rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, 2049); },
@@ -323,6 +356,7 @@ int main() {
     testSparseCheckpointWindowsAndShortResume();
     testCheckpointWindowsAcrossSmallDispatches();
     testRestoresDraftStateFlag();
+    testCausalDraftLayout();
     testInvalidInputs();
     std::cout << "draft context plan tests passed\n";
     return EXIT_SUCCESS;

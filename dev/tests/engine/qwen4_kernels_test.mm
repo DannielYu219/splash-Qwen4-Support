@@ -140,14 +140,16 @@ ops::StepRows stepOf(std::span<const ops::LaneRows> lanes) {
   return {static_cast<uint32_t>(lanes.size()), static_cast<uint32_t>(splash::test::rowsEnd(lanes)), splash::test::mostRows(lanes)};
 }
 
-// Flash-Next's mix: HYPER_CONNECTION_MAXIMUM_STREAMS streams of HYPER_CONNECTION_NORM_HIDDEN
-// values, the hyper-connections' low rank of 320.
+// The compiled mixes: Flash-Next's 2560-wide streams and rank 320, and
+// Qwen4-35B-A3B's 2048-wide streams and rank 256.
 constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS, kRank = 320;
+constexpr std::array kHyperShapes{ops::HyperShape{kHidden, kStreams, kRank},
+                                  ops::HyperShape{HYPER_CONNECTION_NORM_HIDDEN_QWEN4, kStreams, 256}};
 
-void hyperTest(MetalBackend &backend) {
+void hyperTest(MetalBackend &backend, ops::HyperShape shape) {
   std::mt19937 rng(7);
-  const uint32_t rows = 5, hidden = kHidden, streams = kStreams, rank = kRank, width = hidden * streams;
-  const ops::HyperShape shape{hidden, streams, rank};
+  const uint32_t rows = 5, hidden = shape.hidden, streams = shape.streams, rank = shape.rank, width = shape.width();
+  std::cout << "hyper hidden=" << hidden << " rank=" << rank << '\n';
   const auto x = randoms(rng, rows * width, 1.5f);
   const auto norm = randoms(rng, width, 0.3f);
   std::vector<float> normPlus(width);
@@ -242,11 +244,10 @@ void hyperTest(MetalBackend &backend) {
 // The table variants (low and mix into a register-tile projection's Table16
 // table): bit for bit the plain kernel's output followed by the projection's
 // own decode_linear_gguf_prepare, over two lanes of eight rows.
-void hyperTableTest(MetalBackend &backend) {
+void hyperTableTest(MetalBackend &backend, ops::HyperShape shape) {
   std::mt19937 rng(11);
-  const uint32_t lanes = 2, rows = 8 * lanes, hidden = kHidden, streams = kStreams, rank = kRank,
-                 width = hidden * streams;
-  const ops::HyperShape shape{hidden, streams, rank};
+  const uint32_t lanes = 2, rows = 8 * lanes, hidden = shape.hidden, streams = shape.streams, rank = shape.rank,
+                 width = shape.width();
   const auto zeroed = [&](uint64_t bytes) {
     MetalBuffer buffer = scratch(backend, bytes);
     std::memset(buffer.contents(), 0, bytes);
@@ -308,10 +309,9 @@ void hyperTableTest(MetalBackend &backend) {
 // bf16 value by its last bit; under it (`exact` false) they agree within
 // that, and test-engine-metal runs the exact comparison uninstrumented
 // (`qwen4-kernels METALLIB bitwise`).
-void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
+void hyperNormKernelsTest(MetalBackend &backend, ops::HyperShape shape, bool exact) {
   std::mt19937 rng(13);
-  const uint32_t hidden = kHidden, streams = kStreams, rank = kRank, width = hidden * streams;
-  const ops::HyperShape shape{hidden, streams, rank};
+  const uint32_t hidden = shape.hidden, streams = shape.streams, rank = shape.rank, width = shape.width();
   const uint32_t maximumRows = 512;
   auto x = randoms(rng, maximumRows * width, 1.5f);
   // A row of tiny values, where the norm's epsilon counts.
@@ -319,7 +319,30 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
   std::vector<float> normPlus = randoms(rng, width, 0.3f);
   for (float &v : normPlus) v += 1.0f;
   const NormWeights nw{upload(backend, normPlus), true};
-  const MetalBuffer xs = upload(backend, x), inject = upload(backend, randoms(rng, streams * width, 0.02f));
+  const auto injection = randoms(rng, streams * width, 0.02f);
+  const MetalBuffer xs = upload(backend, x), inject = upload(backend, injection);
+  // Both compiled kernels against a CPU reference accumulated in F64,
+  // including the tiny row and every row count on either side of dispatch's cutoff.
+  std::vector<double> reference(maximumRows * width), referenceWeights(maximumRows * streams);
+  for (uint32_t r = 0; r < maximumRows; ++r) {
+    for (uint32_t s = 0; s < streams; ++s) {
+      double sum = 0.0;
+      for (uint32_t d = 0; d < hidden; ++d) {
+        const double v = x[r * width + s * hidden + d];
+        sum += v * v;
+      }
+      const double scale = 1.0 / std::sqrt(sum / hidden + 1e-6);
+      for (uint32_t d = 0; d < hidden; ++d) {
+        const uint32_t c = s * hidden + d;
+        reference[r * width + c] = double(x[r * width + c]) * scale * normPlus[c];
+      }
+    }
+    for (uint32_t j = 0; j < streams; ++j) {
+      double dot = 0.0;
+      for (uint32_t c = 0; c < width; ++c) dot += double(injection[j * width + c]) * reference[r * width + c];
+      referenceWeights[r * streams + j] = 2.0 * sigmoid(dot / streams);
+    }
+  }
   // Equal bytes or, inexact, bf16 values (`floats` false) within their last
   // bit and floats (sums of them) within 1e-4 relative.
   const auto same = [exact](const MetalBuffer &a, const MetalBuffer &b, uint64_t bytes, bool floats = false) {
@@ -341,11 +364,12 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
     std::memset(buffer.contents(), 0, bytes);
     return buffer;
   };
-  bool okKernels = true, okPlain = true;
+  bool okKernels = true, okPlain = true, okReference = true;
   for (const uint32_t rows : {1u, 3u, 8u, 16u, 24u, 32u, 64u, 65u, 128u, 136u, 256u, 512u}) {
     // addNorm's kernel, and the other one on the same rows.
     const bool quarters = rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-    const std::string other = quarters ? "hyper_connection_norm_loaded" : "hyper_connection_norm_quarters";
+    const std::string suffix = hidden == HYPER_CONNECTION_NORM_HIDDEN_QWEN4 ? "_h2048" : "";
+    const std::string other = std::string(quarters ? "hyper_connection_norm_loaded" : "hyper_connection_norm_quarters") + suffix;
     const uint32_t otherThreads = quarters ? HYPER_CONNECTION_ROW_THREADS : HYPER_CONNECTION_NORM_QUARTER_THREADS;
     const HyperConnectionParams params{rows, hidden, streams, rank, 1};
     MetalBuffer normalized = zeroed(rows * width * 2), weights = zeroed(rows * streams * 4);
@@ -357,6 +381,16 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
               {otherThreads, 1, 1});
     ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalizedPlain, MetalBuffer{}, shape, rows);
     run(backend, graph);
+    for (const MetalBuffer &output : {normalized, normalizedOther}) {
+      const auto *values = static_cast<const uint16_t *>(output.contents());
+      for (uint32_t i = 0; i < rows * width; ++i)
+        okReference &= closeBf16(f32(values[i]), reference[i]);
+    }
+    for (const MetalBuffer &output : {weights, weightsOther}) {
+      const auto *values = static_cast<const float *>(output.contents());
+      for (uint32_t i = 0; i < rows * streams; ++i)
+        okReference &= std::fabs(double(values[i]) - referenceWeights[i]) <= 1e-4;
+    }
     const uint64_t rowBytes = uint64_t{rows} * width * 2, weightBytes = uint64_t{rows} * streams * 4;
     const bool kernels = same(normalized, normalizedOther, rowBytes) && same(weights, weightsOther, weightBytes, true);
     okKernels &= kernels;
@@ -365,7 +399,9 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
     okPlain &= plain;
     if (!plain) std::cout << "  a mix without injection differs at " << rows << " rows\n";
   }
-  const std::string how = exact ? "bit for bit" : "close to (instrumented)";
+  const std::string how = std::string(exact ? "bit for bit" : "close to (instrumented)") +
+                          " hidden=" + std::to_string(hidden);
+  check(okReference, "hyper norm: loaded and quarters match F64 CPU reference hidden=" + std::to_string(hidden));
   check(okKernels, "hyper norm: the quarters and loaded kernels' output and weights " + how);
   check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's");
 }
@@ -2052,15 +2088,14 @@ void pleHashTreeRows(MetalBackend &backend) {
 using Extents = std::initializer_list<splash::test::BufferExtent>;
 using Buffers = std::vector<MetalBuffer>;
 
-// Each buffer the hyper-connection kernels reach, at Flash-Next's shape over
+// Each buffer the hyper-connection kernels reach, at both compiled shapes over
 // five rows: the streams (fp32), the norm's F32 weights, every stream's
 // injection weights of the normalized rows and each row's weight per stream,
 // the normalized and gate rows (bf16), the low rank's rows, the block's input
 // and branch, and the stream mean's rows; and the norm's refusal of bf16
 // weights.
-void hyperExtentsTest(MetalBackend &backend) {
-  const uint32_t rows = 5, hidden = kHidden, streams = kStreams, rank = kRank, width = hidden * streams;
-  const ops::HyperShape shape{hidden, streams, rank};
+void hyperExtentsTest(MetalBackend &backend, ops::HyperShape shape) {
+  const uint32_t rows = 5, hidden = shape.hidden, streams = shape.streams, rank = shape.rank, width = shape.width();
   const uint64_t streamBytes = uint64_t{rows} * width * 4, weightBytes = uint64_t{rows} * streams * 4;
   const uint64_t normalizedBytes = uint64_t{rows} * width * 2, hiddenBytes = uint64_t{rows} * hidden * 2;
   splash::test::requireExtents(backend,
@@ -2241,11 +2276,13 @@ int main(int argc, const char *argv[]) {
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
-        hyperNormKernelsTest(backend, true);
+        for (const ops::HyperShape shape : kHyperShapes) hyperNormKernelsTest(backend, shape, true);
       } else {
-        hyperTest(backend);
-        hyperTableTest(backend);
-        hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        for (const ops::HyperShape shape : kHyperShapes) {
+          hyperTest(backend, shape);
+          hyperTableTest(backend, shape);
+          hyperNormKernelsTest(backend, shape, !std::getenv("MTL_SHADER_VALIDATION"));
+        }
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a
@@ -2305,7 +2342,7 @@ int main(int argc, const char *argv[]) {
         pleHashTest(backend);
         pleHashPackedLanes(backend);
         pleHashTreeRows(backend);
-        hyperExtentsTest(backend);
+        for (const ops::HyperShape shape : kHyperShapes) hyperExtentsTest(backend, shape);
         pleExtentsTest(backend);
       }
     } catch (const std::exception &error) {

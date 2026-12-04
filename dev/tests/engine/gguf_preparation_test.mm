@@ -744,12 +744,36 @@ bool blockProjection(const ops::Projection &p, uint32_t n, uint32_t k, std::vect
   return true;
 }
 
+// Fused Qwen4 shared-input projections prepare to the same runtime images as
+// their split counterparts, including qkv/gate and beta/alpha head ordering.
+void checkQwen4FusedInputs(MetalBackend &backend, const std::filesystem::path &directory) {
+  model::QwenTargetDimensions g = qwen4ExpGeometry();
+  g.gdnSigmoidGate = true;
+  TensorTypes types = qwen4ExpTypes();
+  for (const char *name : {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_beta.weight",
+                           "blk.0.ssm_alpha.weight", "blk.0.hc_attn_down.weight", "blk.0.hc_attn_inject.weight",
+                           "blk.0.hc_ffn_down.weight", "blk.0.hc_ffn_inject.weight", "blk.1.hc_attn_down.weight",
+                           "blk.1.hc_attn_inject.weight", "blk.1.hc_ffn_down.weight", "blk.1.hc_ffn_inject.weight",
+                           "blk.0.hc_attn_up.weight", "blk.0.hc_ffn_up.weight", "blk.1.hc_attn_up.weight",
+                           "blk.1.hc_ffn_up.weight", "output_hc_down.weight", "output_hc_up.weight"})
+    types[name] = kQ8_0;
+  std::vector<Tensor> split = targetTensors(g, types);
+  randomize(split, 1701);
+  const std::vector<Tensor> fused = withFusedQwen4Inputs(split, g);
+  const auto splitPath = directory / "qwen4-split-inputs.gguf";
+  const auto fusedPath = directory / "qwen4-fused-inputs.gguf";
+  writeGguf(splitPath, split, g);
+  writeGguf(fusedPath, fused, g);
+  check(preparedImages(backend, fusedPath, g) == preparedImages(backend, splitPath, g),
+        "fused Qwen4 QKV/gate, beta/alpha and hyper/down/inject rows match split-weight images");
+}
 // A qwen35 target read from a GGUF through the production loader: every
 // projection a block projection of the layout's sizes, a fused one a segment
 // per tensor in the layout's padded width, the norms F32 and the GDN output in
 // the GGUF's tiled head order; the head and token table as the GGUF stores them.
 // Its FFN gate is F16, loaded as published, and its up Q4_K, a gate/up pair the
 // target geometry takes.
+
 void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &directory) {
   model::Qwen3_8Layout layout;
   layout.layers = 4;
@@ -2042,6 +2066,8 @@ int main(int argc, char **argv) {
     guarded("a load that fails mid-image", [&] { checkFailedLoad(backend, directory.path()); });
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
+    guarded("preparation of fused Qwen4 shared-input tensors",
+            [&] { checkQwen4FusedInputs(backend, directory.path()); });
     guarded("preparation of BF16 and F16 alpha/beta", [&] { checkFloatAlphaBeta(backend, directory.path()); });
     guarded("preparation of 16-bit float routers, gates and norms",
             [&] {

@@ -12,7 +12,7 @@ the standard library, as the installer reads it through families.py and the
 launcher through serve_options."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # The tags Qwen's and Flint's templates frame reasoning and calls with, each
 # one token of their tokenizers: a think block, and a call's opening and
@@ -328,6 +328,10 @@ QWEN = ChatFormat(
     turn_openings=("<|im_start|>user", "<|im_start|>assistant"),
     image_pad="<|image_pad|>",
 )
+# Qwen4 keeps Qwen's token IDs, XML calls and prompted reasoning, and its
+# template gives tool results a role of their own.
+QWEN4 = replace(QWEN, turn_openings=(*QWEN.turn_openings, "<|im_start|>tool"))
+
 # Flint's: <|end_of_text|> and the role tokens <|user|>, <|observation|> and
 # <|developer|> as stop tokens, and a generation prompt, <|assistant|> alone,
 # that leaves reasoning to the model. Every chat prompt ends with the

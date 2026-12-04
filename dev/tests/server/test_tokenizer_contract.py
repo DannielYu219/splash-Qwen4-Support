@@ -7,7 +7,7 @@ import transformers
 from dev.tests.server_fixtures import READY, console_written, unprepared_hold
 from server import constraints as generation_constraints
 from server import server
-from server.chat_format import QWEN
+from server.chat_format import QWEN, QWEN4
 
 
 class TokenizerContractTests(unittest.TestCase):
@@ -32,6 +32,18 @@ class TokenizerContractTests(unittest.TestCase):
     def test_padded_model_vocabulary_need_not_have_a_token_at_every_index(self):
         generation_constraints.validate_tokenizer(self.tokenizer(), QWEN)
         generation_constraints.check_capabilities(self.tokenizer(), QWEN, READY)
+
+    def test_qwen4_uses_the_same_native_token_contract_with_its_own_tool_role(self):
+        tokenizer = self.tokenizer()
+        generation_constraints.validate_tokenizer(tokenizer, QWEN4)
+        generation_constraints.check_capabilities(tokenizer, QWEN4, READY)
+        self.assertEqual(QWEN4.think_end_id, 248069)
+        self.assertEqual(QWEN4.call_open_id, 248058)
+        tokenizer.get_vocab()["<tool_call>"] += 1
+        with self.assertRaisesRegex(
+            generation_constraints.TokenizerContractError, "native token"
+        ):
+            generation_constraints.validate_tokenizer(tokenizer, QWEN4)
 
     def test_mismatched_thinking_or_call_tokens_are_rejected(self):
         for token in ("</think>", "<tool_call>"):

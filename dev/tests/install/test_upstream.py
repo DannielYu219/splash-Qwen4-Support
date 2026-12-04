@@ -1016,6 +1016,81 @@ class UpstreamTest(unittest.TestCase):
         with self.assertRaises(models.ModelError):
             assembly.verify(chosen.link)
 
+    def test_qwen4_compat_tokenizer_installs_and_rebuilds_offline_from_one_snapshot(
+        self,
+    ):
+        family = families.named("Qwen4-35B-A3B")
+        fake = FakeHub(self, self.cache)
+        model = "someone/quantized-target"
+
+        def target(root):
+            mlx_target(root, family)
+            compat = root / "tokenizer-compat"
+            compat.mkdir()
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                (root / name).rename(compat / name)
+            for name in upstream.TOKENIZER_FILES[2:]:
+                (compat / name).write_text(name)
+            # A stale root sidecar must never join the selected tokenizer.
+            (root / "tokenizer_config.json").write_text("root sidecar")
+            (root / "chat_template.jinja").write_text("root template")
+            (compat / "config.json").write_text('{"model_type":"wrong"}')
+
+        fake.publish(model, "a" * 40, target)
+        fake.publish(family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family))
+        chosen = selection(self.root, model)
+        self.prepare(chosen)
+        snapshot = fake.snapshot(model, "a" * 40)
+
+        def check():
+            record = assembly.verify(chosen.link, full=True)
+            self.assertEqual(record["family"], family.name)
+            self.assertEqual(record["sources"]["draft"]["repo"], family.draft_repo)
+            for name in upstream.TOKENIZER_FILES:
+                self.assertEqual(
+                    (chosen.link / "tokenizer" / name).readlink(),
+                    snapshot / "tokenizer-compat" / name,
+                )
+            for name in ("config.json", "tokenizer/config.json"):
+                self.assertEqual(
+                    (chosen.link / name).readlink(), snapshot / "config.json"
+                )
+
+        check()
+        self.assertNotIn(model + "/tokenizer_config.json", fake.downloads)
+        fake.requests.clear()
+        (chosen.link / "tokenizer/chat_template.jinja").unlink()
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(chosen)
+        check()
+        self.assertEqual(fake.requests, [])
+
+    def test_root_tokenizer_wins_without_borrowing_compat_sidecars(self):
+        root = mlx_target(self.root / "target", DENSE)
+        compat = root / "tokenizer-compat"
+        compat.mkdir()
+        for name in upstream.TOKENIZER_FILES:
+            (compat / name).write_text("compat")
+        inspected = upstream.mlx_target(hub.Repository.local_directory(root), True)
+        self.assertEqual(inspected.files["tokenizer/tokenizer.json"], "tokenizer.json")
+        self.assertEqual(
+            inspected.files["tokenizer/tokenizer_config.json"], "tokenizer_config.json"
+        )
+        self.assertNotIn("tokenizer/chat_template.jinja", inspected.files)
+        (root / "tokenizer_config.json").unlink()
+        with self.assertRaisesRegex(
+            models.ModelError, "missing: tokenizer_config.json"
+        ):
+            upstream.mlx_target(hub.Repository.local_directory(root), True)
+        # Selecting compat cannot borrow the root's remaining sidecar either.
+        (root / "tokenizer.json").unlink()
+        (root / "tokenizer_config.json").write_text("root")
+        (compat / "tokenizer_config.json").unlink()
+        with self.assertRaisesRegex(
+            models.ModelError, "missing: tokenizer-compat/tokenizer_config.json"
+        ):
+            upstream.mlx_target(hub.Repository.local_directory(root), True)
+
     def test_mlx_vision_links_only_the_shards_holding_the_tower(self):
         shards = {
             "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",

@@ -695,20 +695,17 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   requireNumbers(draft, "checkpoint", "draft config",
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
-                  {"num_attention_heads", SPLASH_DRAFT_QUERY_HEADS},
-                  {"num_key_value_heads", SPLASH_DRAFT_KV_HEADS},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
   requireBooleans(draft, "draft config",
-                  {{"is_causal", false},
-                   {"attention_bias", false},
+                  {{"attention_bias", false},
                    {"tie_word_embeddings", false}});
   // The count of target layers its ids number, where its config states it
   // (num_target_layers): its target's, so that its ids name the target's
   // layers (a draft numbered by another count, such as Inkling 2's weight
   // layers beside its 48 applications, would read other rows).
-  if (draft[@"num_target_layers"])
+  if (draft[@"num_target_layers"] && draft[@"num_target_layers"] != NSNull.null)
     requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.layers}});
   requireEqual(requireString(draft, @"hidden_act", "draft config hidden_act"),
                "silu", "checkpoint", "draft config hidden_act");
@@ -758,7 +755,8 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // their edges (selector_softcap_mode after_correction, the one placement
   // the selector runs), stated where its target has one; and its tokens
   // (valid_vocab_size).
-  if (target.logitSoftcap != 0.0F || flash[@"final_logit_softcapping"]) {
+  if (target.logitSoftcap != 0.0F ||
+      (flash[@"final_logit_softcapping"] && flash[@"final_logit_softcapping"] != NSNull.null)) {
     requireNumbers(flash, "checkpoint", "draft config dflash_config",
                    {{"final_logit_softcapping", target.logitSoftcap}});
     requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
@@ -781,12 +779,17 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (flash[@"capture_final_norm"])
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
+  const bool causal = [draft[@"is_causal"] isEqual:@YES];
+  requireBooleans(draft, "draft config", {{"is_causal", causal}});
   const DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
-                  targetLayers);
+                  targetLayers,
+                  requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
+                  requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
+                  causal);
   // Every layer slides (layer_types), as the draft kernels attend each
   // layer's window (sliding_window) alone: a full layer read as sliding
   // drafts from keys it was not trained on, and decodes slower.
@@ -871,6 +874,15 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
     throw std::invalid_argument("vision deepstack layers are unsupported");
 }
 
+// A text architecture can have several Transformers names while its GGUFs
+// retain one architecture name. Its sizes still select the family.
+template <class Layout> bool matchesModelType(const Layout &layout, std::string_view type) {
+  return layout.modelType == type;
+}
+bool matchesModelType(const Qwen4ExpLayout &layout, std::string_view type) {
+  return layout.modelType == type || type == "qwen4_moe_text";
+}
+
 // The descriptor, named name, of an upstream model of the family its text
 // config's model type names, from the source formats its record names, with
 // each config checked: the target's, as those formats require, its vision
@@ -906,7 +918,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   std::optional<TargetLayout> target;
   std::optional<SizeDifference> nearest;
   forEachFamily([&](const auto &layout) {
-    if (layout.modelType != type || layout.flatConfig != flat || target) return;
+    if (!matchesModelType(layout, type) || layout.flatConfig != flat || target) return;
     auto difference = sizeDifference(text, layout, targetSource);
     if (!difference) target = layout;
     else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);

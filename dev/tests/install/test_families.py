@@ -29,6 +29,7 @@ UNUSABLE = {
         "--recalibrate-ane",
     },
     "Qwen3.8-Flash-Next": {"--disable-ane", "--recalibrate-ane"},
+    "Qwen4-35B-A3B": {"--disable-ane", "--recalibrate-ane"},
     "Flint": {
         "--language-only",
         "--state-format",
@@ -63,10 +64,22 @@ UNUSABLE = {
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
+    "Qwen4-35B-A3B": (1048576, 1048576),
 }
 
 
 class OptionReportTests(unittest.TestCase):
+    def test_qwen4_uses_its_released_draft_and_qwen_sampling(self):
+        from server.chat_format import QWEN, QWEN4
+
+        family = families.named("Qwen4-35B-A3B")
+        self.assertEqual(family.draft_repo, "RadixArk/Qwen4-35B-A3B-Dflash2")
+        self.assertIs(family.chat_format, QWEN4)
+        self.assertIs(family.sampling, families.QWEN_SAMPLING)
+        self.assertTrue(family.vision)
+        self.assertEqual(QWEN4.stop_tokens, QWEN.stop_tokens)
+        self.assertIn("<|im_start|>tool", QWEN4.turn_openings)
+
     def test_each_family_is_offered_the_options_its_models_can_use(self):
         # The engine's own facts (its families command), as the app reads
         # them through the script.
@@ -100,7 +113,7 @@ class OptionReportTests(unittest.TestCase):
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
-            serve_options.MAX_YARN_CONTEXT_TOKENS,
+            serve_options.MAX_CONTEXT_TOKENS,
             max(facts["max_context_tokens"] for facts in engine_facts.values()),
         )
 

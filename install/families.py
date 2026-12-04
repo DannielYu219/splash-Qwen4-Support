@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, INKLING2, QWEN, QWEN4, ChatFormat
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -101,6 +101,9 @@ FAMILIES = (
         "incoai/Qwen3.8-Flash-Next-DFlash2",
         QWEN,
         QWEN_SAMPLING,
+    ),
+    ModelFamily(
+        "Qwen4-35B-A3B", "RadixArk/Qwen4-35B-A3B-Dflash2", QWEN4, QWEN_SAMPLING
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),

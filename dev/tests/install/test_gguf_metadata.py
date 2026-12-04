@@ -201,6 +201,65 @@ class GgufMetadataTests(unittest.TestCase):
             metadata.values["tokenizer.chat_template"],
         )
 
+    def test_qwen4_takes_whole_long_tokens_and_preserves_combining_characters(self):
+        values = fixture()
+        long_token = "abcdefghijklmnop" * 8
+        long_id = len(values["tokenizer.ggml.tokens"])
+        values["tokenizer.ggml.tokens"].append(long_token)
+        values["tokenizer.ggml.token_type"].append(NORMAL)
+
+        def backend(profile):
+            metadata = self.metadata(values | {"tokenizer.ggml.pre": profile})
+            files = gguf.tokenizer_files(metadata)
+            return Tokenizer.from_str(files["tokenizer/tokenizer.json"].decode())
+
+        qwen4, qwen35 = backend("qwen4"), backend("qwen35")
+        # No merge path constructs this vocabulary entry. ignore_merges must
+        # still take it whole, as the released tokenizer does.
+        self.assertEqual(qwen4.encode(long_token).ids, [long_id])
+        self.assertNotEqual(qwen35.encode(long_token).ids, [long_id])
+        self.assertIsNone(qwen4.normalizer)
+        self.assertNotEqual(qwen4.encode("e\u0301").ids, qwen4.encode("é").ids)
+        self.assertEqual(qwen35.encode("e\u0301").ids, qwen35.encode("é").ids)
+        for text in ("e\u0301", "क्", "a\u035c"):
+            with self.subTest(text=text):
+                self.assertEqual(len(qwen4.pre_tokenizer.pre_tokenize_str(text)), 1)
+                self.assertEqual(qwen4.decode(qwen4.encode(text).ids), text)
+        self.assertEqual(len(qwen4.pre_tokenizer.pre_tokenize_str("123")), 3)
+
+    def test_qwen4_gguf_geometry_keeps_the_shared_architecture_type(self):
+        # The released qwen4exp header's geometry. Family recognition belongs
+        # to the engine; deriving config must preserve the architecture name.
+        metadata = self.metadata(
+            {
+                "general.architecture": "qwen4exp",
+                "qwen4exp.embedding_length": 2048,
+                "qwen4exp.context_length": 1048576,
+                "qwen4exp.attention.head_count": 16,
+                "qwen4exp.attention.head_count_kv": 2,
+                "qwen4exp.attention.key_length": 256,
+                "qwen4exp.expert_count": 256,
+                "qwen4exp.block_count": 40,
+                "tokenizer.ggml.tokens": ["token"],
+            }
+        )
+        config = gguf.model_config(metadata)
+        self.assertEqual(config["model_type"], "qwen4_exp")
+        self.assertEqual(
+            config["text_config"],
+            {
+                "model_type": "qwen4_exp_text",
+                "hidden_size": 2048,
+                "max_position_embeddings": 1048576,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 256,
+                "num_hidden_layers": 40,
+                "vocab_size": 1,
+            },
+        )
+
     def test_invalid_tokenizer_metadata_is_rejected(self):
         types = fixture()["tokenizer.ggml.token_type"]
         for key, value in (

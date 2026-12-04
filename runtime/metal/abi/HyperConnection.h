@@ -16,14 +16,16 @@
 // The most streams a mix reads.
 #define HYPER_CONNECTION_MAXIMUM_STREAMS 4u
 // The mix norm's kernels, compiled for HYPER_CONNECTION_MAXIMUM_STREAMS
-// streams of HYPER_CONNECTION_NORM_HIDDEN values (ops::HyperConnection::addNorm,
-// Qwen3.8-Flash-Next's shape, which model/Qwen4Exp.hpp asserts):
+// streams of HYPER_CONNECTION_NORM_HIDDEN (Flash-Next) or
+// HYPER_CONNECTION_NORM_HIDDEN_QWEN4 (Qwen4-35B-A3B) values. The latter
+// kernels append _h2048 to their names (ops::HyperConnection::addNorm):
 // hyper_connection_norm_quarters, a threadgroup of
 // HYPER_CONNECTION_NORM_QUARTER_THREADS threads per row, for an injecting mix
 // of at most HYPER_CONNECTION_NORM_QUARTER_ROWS rows, and
 // hyper_connection_norm_loaded, a threadgroup of HYPER_CONNECTION_ROW_THREADS
 // per row, for the rest.
 #define HYPER_CONNECTION_NORM_HIDDEN 2560u
+#define HYPER_CONNECTION_NORM_HIDDEN_QWEN4 2048u
 #define HYPER_CONNECTION_NORM_QUARTER_THREADS (HYPER_CONNECTION_MAXIMUM_STREAMS * HYPER_CONNECTION_ROW_THREADS)
 #define HYPER_CONNECTION_NORM_QUARTER_ROWS 64u
 

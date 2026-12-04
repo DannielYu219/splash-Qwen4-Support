@@ -86,6 +86,7 @@ struct DFlashDraftLayout final {
   float rotaryTheta = 0.0F;
   uint32_t selectorRank = 0;
   uint32_t kvHeads = 0;
+  bool causal = false;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs):
   // the first targetLayerCount of targetLayers, targetHiddenSize() values a
@@ -104,7 +105,7 @@ struct DFlashDraftLayout final {
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension};
+            attentionHeadDimension, causal};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
@@ -123,7 +124,9 @@ struct DFlashDraftLayout final {
 // selector are those the kernels are built for.
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
-                                            std::span<const uint32_t> targetLayers);
+                                            std::span<const uint32_t> targetLayers,
+                                            uint32_t queryHeads = 32, uint32_t kvHeads = 8,
+                                            bool causal = false);
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};
