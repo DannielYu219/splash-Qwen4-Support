@@ -1909,3 +1909,20 @@ byte but for the 27B's GDN decay vectors, each within a float ULP. For an
 installed package it also names the Hub cache folder holding the package's
 files, which nothing reads any more and can be deleted. A package is
 recognized by its `manifest.json`, which names the package format.
+
+## LFM3-1.7B GGUF
+
+For text generation, pair an LFM3-1.7B GGUF with the
+`Lottolabs/LFM3-1.7B-DFlash-Drafter` checkpoint. Keep `config.json`,
+`model.safetensors` and `draft_vocab.json` together in the draft directory.
+For example, from a checkout with local weights, run
+
+```sh
+./splash serve --model local/LFM3 --model-dir /path/to/LFM3-1.7B-Q4_K_M.gguf \
+  --draft-model /path/to/draft --max-context 4096
+```
+
+The target uses Metal for short convolutions and both sliding-window and
+full attention. The drafter reads target layers 2, 12 and 23 and restricts
+proposals to the token IDs in `draft_vocab.json`. Other LFM3 sizes and
+multimodal inputs are outside this configuration.

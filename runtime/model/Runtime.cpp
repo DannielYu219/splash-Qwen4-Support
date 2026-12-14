@@ -2845,12 +2845,18 @@ struct Runtime::Impl {
   // RoPE tables of its positions, the draft's rows alone (the target's follow
   // the layout the cycle's selector writes: encodeBatchVerifyInput), the
   // embedding of its input tokens and the mask rows its block fills.
-  void encodeDraftInputs(CommandGraph &graph, uint32_t lanes) const {
+  void encodeDraftInputs(CommandGraph &graph, std::span<Request *const> entries) const {
+    const uint32_t lanes = static_cast<uint32_t>(entries.size());
     addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
                   {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
                   decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
     targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
                                    decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
+    if (geometry.draft.direct)
+      for (uint32_t i = 0; i < lanes; ++i)
+        draftModel.addDirectInput(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes),
+                                  states.window(entries[i]->stateLane),
+                                  decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), i);
     draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
   }
 
@@ -2918,7 +2924,7 @@ struct Runtime::Impl {
     const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
                                                   std::span(tokens).first(lanes), std::span(trees).first(lanes));
     if (layers == DraftLayers::Run) {
-      encodeDraftInputs(graph, lanes);
+      encodeDraftInputs(graph, entries);
       const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
       ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
                                         operators.draftAttention(geometry.draft.attentionShape(), lanes));
@@ -2959,7 +2965,7 @@ struct Runtime::Impl {
         decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
         decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lengths, std::span(starts).first(lanes),
         geometry.target.maskToken, operators.draftAttention(geometry.draft.attentionShape(), lanes));
-    encodeDraftInputs(graph, lanes);
+    encodeDraftInputs(graph, entries);
     draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
   }
 
@@ -3273,10 +3279,10 @@ struct Runtime::Impl {
     std::array<uint32_t, kLaneCount> startPositions{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       startPositions[lane] = static_cast<uint32_t>(items[lane].logicalPosition);
-    // Where decode captures states, each lane's window takes the rows it
-    // retained as its rings do, so that it stays current for a capture.
+    // Direct drafting reads the last retained context row every cycle, even
+    // when no decode checkpoints are requested.
     DFlashContextBuffers buffers;
-    for (uint32_t lane = 0; capturesInDecode() && lane < lanes; ++lane)
+    for (uint32_t lane = 0; (geometry.draft.direct || capturesInDecode()) && lane < lanes; ++lane)
       buffers.windows[lane] = states.window(entries[lane]->stateLane);
     buffers.linearScratch = decodeArena->linearScratch();
     buffers.capturedTargetHidden = d(DecodeTensor::CapturedTargetHidden);
@@ -5394,6 +5400,9 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
   return std::visit(
       [](const auto &weights) {
         std::vector<ops::SwiGluProjections> layers;
+        // The split ends in a residual add. Sandwich norms must run before that add.
+        if (weights.layout.shortConvTaps)
+          return layers;
         for (const auto &layer : weights.layers) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);
           if (!dense) return std::vector<ops::SwiGluProjections>{};

@@ -48,6 +48,12 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::Lfm3Layout{}.family) {
+    constexpr std::array<uint32_t, 3> taps{2, 12, 23};
+    auto draft = model::draftLayout(2048, 128000, 3, 6144, 10000, taps, {.query = 16, .kv = 4});
+    draft.direct = true;
+    return draft;
+  }
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 

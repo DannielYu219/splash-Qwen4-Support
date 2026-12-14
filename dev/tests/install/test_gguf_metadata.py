@@ -20,6 +20,7 @@ from dev.tests.installer_fixtures import (
     DRAFT_COMMIT,
     FLASH_NEXT,
     GGML,
+    LFM3,
     MOE,
     NORMAL,
     QWEN4,
@@ -53,6 +54,21 @@ class GgufMetadataTests(unittest.TestCase):
 
     def metadata(self, values):
         return gguf.Metadata(write_gguf(self.root / "model.gguf", values))
+
+    def test_lfm3_requires_consistent_attention_and_shortconv_layers(self):
+        values = fixture(family=LFM3)
+        heads = "lfm3.attention.head_count_kv"
+        sliding = "lfm3.attention.sliding_window_pattern"
+        for key, pattern in (
+            (heads, values[heads][:-1]),
+            (heads, [0, 0, 8, *values[heads][3:]]),
+            (sliding, [True, *values[sliding][1:]]),
+        ):
+            with (
+                self.subTest(key=key, pattern=pattern),
+                self.assertRaises(models.ModelError),
+            ):
+                gguf.model_config(self.metadata(values | {key: pattern}))
 
     def test_reader_stops_before_weights_and_checks_bounds(self):
         path = write_gguf(self.root / "small.gguf", {"key": "value"})

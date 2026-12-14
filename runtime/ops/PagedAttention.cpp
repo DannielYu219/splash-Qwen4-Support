@@ -75,6 +75,7 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
+    CompiledAttention{16, 4, 128, kv::Reads::EveryPage, false, false, 64, false, 255, "_kv4_g4_d128", "_kv4_d128"},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
 };
 

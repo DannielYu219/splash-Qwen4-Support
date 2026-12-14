@@ -88,7 +88,7 @@ inline void draft_qkv_prepare_phase(
     float value = thread_index < HeadDim ? float(source[thread_index]) : 0.0f;
     const float inverse = rms_inverse_of_sums(value * value, HeadDim,
                                               reductions, thread_index, lane,
-                                              simd_group);
+                                              simd_group, KVHeads == 4 ? 1e-5f : kRmsEpsilon);
     if (thread_index < HeadDim)
       head[thread_index] = bfloat(value * inverse * float(weight[thread_index]));
     threadgroup_barrier(mem_flags::mem_threadgroup);

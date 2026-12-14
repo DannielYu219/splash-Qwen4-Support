@@ -25,7 +25,7 @@ inline void draft_context_kv_phase(
   float element = thread_index < HeadDim ? float(source[thread_index]) : 0.0f;
   const float inverse = rms_inverse_of_sums(element * element, HeadDim,
                                             reductions, thread_index, lane,
-                                            simd_group);
+                                            simd_group, KVHeads == 4 ? 1e-5f : kRmsEpsilon);
   if (thread_index < HeadDim) {
     normalized[thread_index] =
         bfloat(element * inverse * float(k_norm[thread_index]));

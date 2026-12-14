@@ -1,0 +1,19 @@
+{
+  "hidden": 2048,
+  "target_hidden": 2048,
+  "heads": 16,
+  "kv_heads": 4,
+  "head_dim": 128,
+  "ffn": 6144,
+  "layers": 3,
+  "block": 8,
+  "window": 2048,
+  "theta": 10000.0,
+  "taps": [
+    2,
+    12,
+    23
+  ],
+  "direct": true,
+  "draft_vocab": 65536
+}

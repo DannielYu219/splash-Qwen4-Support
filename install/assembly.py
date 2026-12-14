@@ -337,7 +337,10 @@ def vocabulary(path: Path) -> int:
     """The vocabulary the assembly path names serves: its DFlash2 draft's
     (draft/config.json), which the engine refuses unless it is its target's
     (ModelDescriptor.mm readDraftLayout)."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    draft = models.read_json(Path(path) / "draft/config.json")
+    size = draft.get("vocab_size")
+    if draft.get("direct") is True:
+        size = models.read_json(Path(path) / "config.json").get("vocab_size")
     if type(size) is not int or size <= 0:
         raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
     return size

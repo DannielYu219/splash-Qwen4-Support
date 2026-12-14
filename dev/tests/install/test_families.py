@@ -15,6 +15,19 @@ ROOT = Path(__file__).resolve().parents[3]
 # The options of `splash serve` the models of each family cannot use, as the
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
+    "LFM3-1.7B": {
+        "--ple-memory",
+        "--ple-file-cache",
+        "--expert-memory",
+        "--sparse-kv-memory",
+        "--state-format",
+        "--cached-states",
+        "--max-image-pixels",
+        "--loop-adapter",
+        "--language-only",
+        "--disable-ane",
+        "--recalibrate-ane",
+    },
     "Qwen3.8-27B": {
         "--expert-memory",
         "--ple-memory",
@@ -75,6 +88,7 @@ UNUSABLE = {
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
+    "LFM3-1.7B": (262144, 262144),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),

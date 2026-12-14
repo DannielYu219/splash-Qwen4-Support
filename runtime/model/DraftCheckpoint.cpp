@@ -74,6 +74,18 @@ gguf::Image layerImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   const std::string prefix = "layers." + std::to_string(layer) + ".";
   const std::string attention = prefix + "self_attn.";
   const uint64_t hidden = layout.hiddenSize, kv = uint64_t{layout.kvHeads} * layout.attentionHeadDimension;
+  if (layout.direct) {
+    b.stored(prefix + "n1.weight", {hidden});
+    b.projection({{prefix + "q", layout.attentionSize}, {prefix + "k", kv}, {prefix + "v", kv}}, hidden);
+    b.stored(prefix + "q_norm.weight", {layout.attentionHeadDimension});
+    b.stored(prefix + "k_norm.weight", {layout.attentionHeadDimension});
+    b.projection({{prefix + "o", hidden}}, layout.attentionSize);
+    b.stored(prefix + "n2.weight", {hidden});
+    b.projection({{prefix + "gate", layout.intermediateSize}}, hidden);
+    b.projection({{prefix + "up", layout.intermediateSize}}, hidden);
+    b.projection({{prefix + "down", hidden}}, layout.intermediateSize);
+    return b.finish();
+  }
   const auto convolution = [&](const std::string &name) {
     b.stored(name + ".base_kernel", {SPLASH_DRAFT_CONVOLUTION_STAGES, SPLASH_DRAFT_CONVOLUTION_TAPS, hidden});
     b.projection({{name + ".kernel_projection", layout.dynamicSize}}, hidden);
@@ -100,6 +112,11 @@ gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   b.projection({{"fc", hidden}}, layout.targetHiddenSize());
   b.stored("hidden_norm.weight", {hidden});
   b.stored("norm.weight", {hidden});
+  if (layout.direct) {
+    b.stored("ctx_gain", {hidden});
+    b.stored("mask", {SPLASH_DRAFT_QUERY_ROWS, hidden});
+    return b.finish();
+  }
   b.projection({{selector + "hidden_projection", layout.selectorRank}}, hidden);
   b.stored(selector + "predecessor_codebook", {layout.vocabularySize, layout.selectorRank});
   b.stored(selector + "successor_codebook", {layout.vocabularySize, layout.selectorRank});
@@ -126,6 +143,8 @@ uint64_t draftImageBytes(const std::filesystem::path &directory, const DFlashDra
 DraftCheckpointLoader::DraftCheckpointLoader(metal::MetalBackend &backend, WeightImages &images,
                                              const std::filesystem::path &directory, const DFlashDraftLayout &layout)
     : backend_(backend), images_(images), planned_(std::make_shared<Planned>(directory)) {
+  if (layout.direct)
+    directVocabulary = readDirectVocabulary(directory / "draft_vocab.json", layout.vocabularySize);
   planned_->images = planDraftImages(planned_->checkpoint, layout);
 }
 

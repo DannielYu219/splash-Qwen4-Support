@@ -224,10 +224,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
-    return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
-           (!stateLayout.layers || gdnShape().valid()) &&
-           kvLayout.kvHeads == attentionKvHeads &&
-           kvLayout.headDimension == attentionHeadDimension &&
+    return captured() && stateLayout.layers == gdnLayerCount() &&
+           kvLayout.attentionLayers == attentionLayerCount() && (!stateLayout.layers || gdnShape().valid()) &&
+           kvLayout.kvHeads == attentionKvHeads && kvLayout.headDimension == attentionHeadDimension &&
            sized(prefillProjections) && sized(decodeProjections) &&
            ((ffnKind == QwenFfnKind::Dense && dense) ||
             (ffnKind == QwenFfnKind::SparseMoe && moeBlockShape().valid() && (!leadingDenseLayers || dense)));
@@ -715,7 +714,12 @@ protected:
     if (!range.first)
       for (Step &step : steps) layers.addPrefillBegin(step);
     for (uint32_t index = 0; index < range.first; ++index)
-      for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
+      for (Step &step : steps) {
+        if (layers.attends(index))
+          ++step.attentionLayer;
+        else if (!geometry_.shortConvTaps)
+          ++step.gdnLayer;
+      }
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
@@ -787,7 +791,8 @@ protected:
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;
   void addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,
-                       BlockOutput output, std::span<const ops::AttentionBlocks> blocks = {}) const;
+                       BlockOutput output, std::span<const ops::AttentionBlocks> blocks = {},
+                       metal::MetalBuffer gate = {}) const;
   // The FFNs of a layer whose residual is one row of hiddenSize values: each
   // reads the RMS norm `norm` of the mixer's `residual` rows and adds its
   // output to them into `output`. A dense SwiGLU, in a prefill on the

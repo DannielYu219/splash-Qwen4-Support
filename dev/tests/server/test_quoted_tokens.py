@@ -1220,7 +1220,22 @@ class SpelledTagTests(fixtures.HarnessTestCase):
             + self.written(family, chat_format.text_close)
         )
 
+    def opens_reasoning(self, family):
+        if not family.chat_format.prompt_switches_reasoning:
+            return False
+        prompt = family.tokenizer.apply_chat_template(
+            [{"role": "user", "content": "question"}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        return prompt.rstrip().endswith(family.chat_format.think_open)
+
     def respond(self, family, output, path, stream, thinking, **extra):
+        # An always-thinking template still opens reasoning at effort none.
+        # A stop on the close itself would end generation before the answer.
+        if not thinking and self.opens_reasoning(family) and not extra.get("stop"):
+            output = [family.chat_format.think_end_id, *output]
         harness = self.harness(
             fixtures.FakeRuntime(fixtures.Plan([[token] for token in output])),
             tokenizer=family.tokenizer,
@@ -1300,7 +1315,9 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                         thinking=False,
                         stop=[close],
                     ),
-                    {"reasoning": "", "text": "It writes ", "call": ""},
+                    {"reasoning": "It writes ", "text": "", "call": ""}
+                    if self.opens_reasoning(family)
+                    else {"reasoning": "", "text": "It writes ", "call": ""},
                 )
 
     def test_a_stop_inside_a_tag_s_token_leaves_none_of_the_tag(self):

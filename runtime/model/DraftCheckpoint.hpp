@@ -18,6 +18,8 @@ struct DFlashDraftLayout;
 // planes as MLX's affine quantization rounds it, every other tensor copied as
 // stored. The checkpoint is planned once; each image is written into memory
 // when it is opened.
+std::vector<uint8_t> readDirectVocabulary(const std::filesystem::path &, uint32_t);
+
 class DraftCheckpointLoader final {
 public:
   DraftCheckpointLoader(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
@@ -25,6 +27,7 @@ public:
   DraftCheckpointLoader(const DraftCheckpointLoader &) = delete;
   DraftCheckpointLoader &operator=(const DraftCheckpointLoader &) = delete;
 
+  std::vector<uint8_t> directVocabulary;
   [[nodiscard]] WeightFile layer(uint32_t index);
   [[nodiscard]] WeightFile model();
   // Whether the checkpoint ships its mask token's embedding (kDraftMaskEmbedding),

@@ -868,12 +868,64 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
+struct Lfm3Gguf final {
+  static constexpr std::string_view architecture = "lfm3";
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    expect("shortconv.l_cache", g.shortConvTaps);
+    expect("attention.sliding_window", g.slidingWindow);
+    expectFloat("rope.freq_base_swa", 10000.0);
+    const auto pattern = [&](bool heads) {
+      return [&, heads](std::span<const double> values) {
+        if (values.size() != g.layers)
+          return false;
+        uint32_t attention = 0;
+        for (uint32_t i = 0; i < g.layers; ++i) {
+          const bool attends = g.isFullAttentionLayer(i);
+          const auto value = heads ? g.attentionKvHeads : (g.slidingLayers >> attention & 1);
+          if (values[i] != (attends ? value : 0))
+            return false;
+          attention += attends;
+        }
+        return true;
+      };
+    };
+    expectArray("attention.head_count_kv", pattern(true));
+    expectArray("attention.sliding_window_pattern", pattern(false));
+  }
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const auto p = prefix(index);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    if (g.isFullAttentionLayer(index)) {
+      mixerImage(b, g, p, true);
+      b.floatTensor(p + "attn_gate.weight", g.attentionQueryHeads, g.hiddenSize, true);
+    } else {
+      b.quantized(p + "shortconv.in_proj.weight", 3 * g.hiddenSize, g.hiddenSize);
+      b.floatTensor(p + "shortconv.conv.weight", g.hiddenSize, g.shortConvTaps, true);
+      b.quantized(p + "shortconv.out_proj.weight", g.hiddenSize, g.hiddenSize);
+    }
+    b.floatNorm(p + "post_attention_norm.weight", g.hiddenSize);
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+    b.floatNorm(p + "post_ffw_norm.weight", g.hiddenSize);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) {
+    b.floatValues("rope_freqs.weight", g.rotaryPairs);
+    b.floatNorm("output_norm.weight", g.hiddenSize);
+  }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &, std::vector<Image> &) {
+  }
+};
+
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
 // architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
 // (HybridGguf). Another architecture is refused, so a layout without a family
 // here fails by name rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
+  if (architecture == Lfm3Gguf::architecture)
+    return use(Lfm3Gguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
@@ -896,7 +948,8 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   }
   Builder headImage(file, g, problems, "head.bin", layerImages, 2, options);
   head(headImage);
-  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize);
+  headImage.quantized(g.shortConvTaps && !file.find("output.weight") ? "token_embd.weight" : "output.weight",
+                      g.vocabularySize, g.hiddenSize);
   images.push_back(headImage.finish());
   Builder embedding(file, g, problems, "embedding.bin", g.vocabularySize, g.hiddenSize, options);
   embedding.embeddingRows("token_embd.weight");
@@ -1230,7 +1283,8 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
   expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
-  expect("attention.head_count_kv", geometry.attentionKvHeads);
+  if (!geometry.shortConvTaps)
+    expect("attention.head_count_kv", geometry.attentionKvHeads);
   expect("attention.key_length", geometry.attentionHeadDimension);
   expect("attention.value_length", geometry.attentionHeadDimension);
   // A GGUF whose RoPE rotates whole heads (Flint's) need not state the
@@ -1239,7 +1293,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   expectFloat("rope.freq_base", geometry.rotaryTheta);
-  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  expectFloat("attention.layer_norm_rms_epsilon", geometry.normEpsilon);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {

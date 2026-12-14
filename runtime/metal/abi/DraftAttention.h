@@ -18,7 +18,7 @@
 // rows together, as 32 attention rows, a query group: a KV head of 32/8 is
 // one group, one of 16/2 two. The first pair is SPLASH_DRAFT_QUERY_HEADS over
 // SPLASH_DRAFT_KV_HEADS, a draft's unless its config states others.
-#define SPLASH_DRAFT_HEAD_PAIRS(X) X(32u, 8u, , ) X(16u, 2u, _q16kv2, _kv2)
+#define SPLASH_DRAFT_HEAD_PAIRS(X) X(32u, 8u, , ) X(16u, 2u, _q16kv2, _kv2) X(16u, 4u, _q16kv4, _kv4)
 #define SPLASH_DRAFT_QUERY_HEADS 32u
 #define SPLASH_DRAFT_KV_HEADS 8u
 #define SPLASH_DRAFT_HEAD_DIMENSION 128u

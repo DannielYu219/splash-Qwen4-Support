@@ -1,3 +1,4 @@
+#include "ops/Lfm3.hpp"
 #include "model/QwenTarget.hpp"
 
 #include "model/Flint.hpp"
@@ -310,7 +311,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
 // through its lists, which those reads locate (SpilledKvReads::verify): its
 // rows that read their page tables read only Full pages (SparseKvShape).
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,
-                                 BlockOutput output, std::span<const ops::AttentionBlocks> blocks) const {
+                                 BlockOutput output, std::span<const ops::AttentionBlocks> blocks,
+                                 metal::MetalBuffer gate) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer++;
@@ -379,8 +381,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
+       b.linearScratch, lastRows || gate ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
+  if (gate)
+    ops::lfm3::gate(step.graph, {b.normalized, gate, b.attentionHidden}, geometry_.attentionQueryHeads, step.rows);
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.
   metal::MetalBuffer residual = std::move(output.residual);

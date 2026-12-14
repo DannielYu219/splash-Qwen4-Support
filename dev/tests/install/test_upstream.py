@@ -35,6 +35,7 @@ from dev.tests.installer_fixtures import (
     ISTA,
     ISTA_FIRST,
     ISTA_TABLES,
+    LFM3,
     MODEL,
     MOE,
     PROCESSOR,
@@ -247,6 +248,16 @@ class UpstreamTest(unittest.TestCase):
         # The engine's check (its model-check command), with and without the
         # draft, of each family's MLX checkpoint (Inkling 2's release's).
         for family in families.FAMILIES:
+            if family == LFM3:
+                with self.assertRaisesRegex(
+                    models.ModelError, "requires a GGUF target"
+                ):
+                    upstream.check_model(
+                        "mlx-affine",
+                        "none",
+                        CONFIGS / family.name.lower() / "config.json",
+                    )
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"

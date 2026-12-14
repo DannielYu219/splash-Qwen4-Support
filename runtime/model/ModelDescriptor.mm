@@ -28,6 +28,25 @@
 #include <utility>
 
 namespace splash::model {
+std::vector<uint8_t> readDirectVocabulary(const std::filesystem::path &path, uint32_t size) {
+  @autoreleasepool {
+    NSData *data = [NSData dataWithContentsOfFile:@(path.c_str())];
+    id ids = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![ids isKindOfClass:[NSArray class]] || [ids count] != 65536)
+      throw std::invalid_argument("expected 65536 tokens in draft_vocab.json");
+    std::vector<uint8_t> allowed(size);
+    for (id value in ids) {
+      if (![value isKindOfClass:[NSNumber class]] ||
+          CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+          [value doubleValue] != [value unsignedIntValue] || [value unsignedIntValue] >= size ||
+          allowed[[value unsignedIntValue]])
+        throw std::invalid_argument("invalid or duplicate draft_vocab.json token");
+      allowed[[value unsignedIntValue]] = 1;
+    }
+    return allowed;
+  }
+}
+
 namespace {
 
 // A model's records and configurations are kilobytes of JSON: a file past
@@ -442,6 +461,17 @@ std::vector<uint32_t> layersOf(uint64_t mask, uint32_t layers) {
   for (uint32_t layer = 0; layer < layers && layer < 64; ++layer)
     if (mask >> layer & 1) result.push_back(layer);
   return result;
+}
+
+void validateTextConfig(NSDictionary *text, const Lfm3Layout &target, TargetSource source) {
+  if (source != TargetSource::Gguf)
+    throw std::invalid_argument("LFM3 requires a GGUF target");
+  validateTextConfig(text, static_cast<const QwenHybridLayout &>(target), source);
+  requireNumbers(text, sourceName(source), "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"sliding_window", target.slidingWindow},
+                  {"conv_L_cache", target.shortConvTaps},
+                  {"rms_norm_eps", 1e-5}});
 }
 
 // Flint's text configuration, its config.json at the top level: the sizes
@@ -1018,6 +1048,27 @@ void requireQuantization(NSDictionary *config, std::vector<gguf::IntegerScheme> 
 // adapter: a config without one takes its target's, and one that states
 // another is refused.
 DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
+  if (target.shortConvTaps) {
+    requireBooleans(draft, "draft config", {{"direct", true}});
+    requireNumbers(draft, "checkpoint", "draft config",
+                   {{"hidden", target.hiddenSize},
+                    {"target_hidden", target.hiddenSize},
+                    {"heads", 16},
+                    {"kv_heads", 4},
+                    {"head_dim", 128},
+                    {"ffn", 6144},
+                    {"layers", 3},
+                    {"block", 8},
+                    {"window", 2048},
+                    {"theta", 10000},
+                    {"draft_vocab", 65536}});
+    constexpr std::array<uint32_t, 3> taps{2, 12, 23};
+    requireWholes(requireArray(draft, @"taps", "draft taps"), taps, "checkpoint", "draft taps");
+    auto layout =
+        draftLayout(target.hiddenSize, target.vocabularySize, 3, 6144, 10000, taps, {.query = 16, .kv = 4});
+    layout.direct = true;
+    return layout;
+  }
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
   if (architectures.count != 1 ||
@@ -1486,7 +1537,7 @@ std::vector<FamilyFacts> familyFacts() {
                      .recurrentState = layout.gdnStateLayout().layers > 0,
                      .pleTable = layout.pleNgram > 0,
                      .sparseKv = sparseKvShape(layout).has_value(),
-                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
+                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense && !layout.shortConvTaps,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",

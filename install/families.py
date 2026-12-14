@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -160,6 +160,13 @@ class ModelFamily:
 
 
 FAMILIES = (
+    ModelFamily(
+        "LFM3-1.7B",
+        "Lottolabs/LFM3-1.7B-DFlash-Drafter",
+        replace(QWEN, think_end_id=124902, call_open_id=125019, image_pad=None),
+        SamplingDefaults(temperature=0.7, top_p=0.95, top_k=50),
+        vision=False,
+    ),
     ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
     ModelFamily(
         "Qwen3.6-35B-A3B", "incoai/Qwen3.6-35B-A3B-DFlash2", QWEN, QWEN_SAMPLING

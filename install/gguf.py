@@ -215,7 +215,13 @@ INKLING2_PATTERN = (
 # whether text is NFC-normalized before them; and whether its BPE takes a
 # piece its vocabulary holds whole as that token before any merge
 # (ignore_merges), as o200k's does and Inkling 2's tokenizer.json states.
+LFM2_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
 TOKENIZER_PROFILES = {
+    "lfm2": ((LFM2_PATTERN,), False, True),
     "qwen35": ((QWEN35_PATTERN,), True, False),
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
@@ -394,6 +400,8 @@ def model_config(metadata, vision=None):
         "num_key_value_heads": "attention.head_count_kv",
         "head_dim": "attention.key_length",
     }
+    if arch == "lfm3":
+        del fields["num_key_value_heads"]  # Zero on ShortConv layers.
     if architecture.moe:
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
@@ -494,6 +502,32 @@ def real(metadata, key):
 # The router functions of llama_expert_gating_func_type, by its value, as a
 # configuration's router_score_function names them.
 EXPERT_GATING_FUNCTIONS = {1: "softmax", 2: "sigmoid"}
+
+
+def lfm3_text_config(metadata, arch):
+    heads = metadata.require(arch + ".attention.head_count_kv", list)
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+    if len(heads) != len(sliding) or any(
+        type(n) is not int or n < 0 or (not n and window)
+        for n, window in zip(heads, sliding)
+    ):
+        raise ModelError("invalid LFM3 attention head pattern")
+    return {
+        "num_key_value_heads": layer_size(
+            metadata,
+            arch,
+            "attention.head_count_kv",
+            [i for i, n in enumerate(heads) if n],
+        ),
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "conv_L_cache": metadata.positive(arch + ".shortconv.l_cache"),
+        "layer_types": [
+            "conv" if not n else "sliding_attention" if window else "full_attention"
+            for n, window in zip(heads, sliding)
+        ],
+        "rms_norm_eps": real(metadata, arch + ".attention.layer_norm_rms_epsilon"),
+    }
 
 
 def flint_stop_tokens(metadata):
@@ -826,6 +860,7 @@ class Architecture:
 
 # The GGUF text architectures Splash serves, by general.architecture.
 ARCHITECTURES = {
+    "lfm3": Architecture("lfm3", moe=False, flat=True, text_config=lfm3_text_config),
     "qwen35": Architecture("qwen3_5_text", moe=False),
     "qwen35moe": Architecture("qwen3_5_moe_text", moe=True),
     "qwen4exp": Architecture("qwen4_exp_text", moe=True),

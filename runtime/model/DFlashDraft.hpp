@@ -91,6 +91,7 @@ struct DFlashDraftLayout final {
   // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
   // the other families' drafts were.
   bool causalAttention = false;
+  bool direct = false;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
   // draftReadsNextMix):
@@ -244,6 +245,7 @@ struct DFlashDraftWeights final {
   ops::NormWeights hiddenNorm;
   ops::NormWeights finalNorm;
   ops::Projection selectorProjection;
+  metal::MetalBuffer contextGain, allowedTokens;
   metal::MetalBuffer predecessorCodebook;
   metal::MetalBuffer successorCodebook;
   // The mask token's BF16 embedding the checkpoint ships, or none
@@ -342,6 +344,8 @@ public:
   // Sets each of `lanes` lanes' mask rows of the draft input `rows` (all but
   // its anchor's, row 0 of its draftQueryRows) to the mask embedding the
   // checkpoint ships; without one they keep the target table's row.
+  void addDirectInput(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer, metal::MetalBuffer,
+                      uint32_t) const;
   void addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const;
 
   // A decode step's context rows (`step`, among the target's captured rows):

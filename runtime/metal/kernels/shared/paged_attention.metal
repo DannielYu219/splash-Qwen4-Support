@@ -126,6 +126,12 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g8, 2, 8, 256, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16, 2, 16, 256, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128, 4, 8, 128, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfloat, false)
+PAGED_ATTENTION_SPLIT(attention_q8_split_kv4_g4_d128, 4, 4, 128, 0, int8_t, false)
+PAGED_ATTENTION_SPLIT(attention_q8_split_kv4_g4_d128_w255, 4, 4, 128, 255, int8_t, false)
+PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g4_d128, 4, 4, 128, 0, int8_t, true)
+PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g4_d128_w255, 4, 4, 128, 255, int8_t, true)
+PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g4_d128, 4, 4, 128, 0, bfloat, false)
+PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g4_d128_w255, 4, 4, 128, 255, bfloat, false)
 #undef PAGED_ATTENTION_SPLIT
 
 // Bindings: the partials and statistics, the projection's packed rows (a
@@ -180,6 +186,8 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfl
 #define PAGED_ATTENTION_SINK_REDUCE(Name, Heads, Group, HeadDim, Window, Gated)                                \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, false)                        \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, true)
+PAGED_ATTENTION_REDUCE(attention_reduce_kv4_g4_d128, 4, 4, 128, 0, false)
+PAGED_ATTENTION_REDUCE(attention_reduce_kv4_g4_d128_w255, 4, 4, 128, 255, false)
 PAGED_ATTENTION_REDUCE(attention_reduce, 4, 6, 256, 0, true)
 PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g8, 2, 8, 256, 0, true)
 PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16, 2, 16, 256, 0, true)

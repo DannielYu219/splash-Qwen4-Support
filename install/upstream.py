@@ -2068,5 +2068,7 @@ def draft_files(repo, target, following=0):
             f"{error}"
         ) from error
     mask = {DRAFT_MASK_EMBEDDING} & set(repo.files)
+    if family.name == "LFM3-1.7B":
+        mask.add("draft_vocab.json")
     downloaded = repo.download({"config.json", *weights, *mask}, reserve=following)
     return {"draft/" + name: path for name, path in downloaded.items()}

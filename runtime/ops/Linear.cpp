@@ -407,7 +407,11 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
          .prepared = normalized},
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows));
   }
-  addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
+  if (residual)
+    addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
+  else
+    add(graph, {.input = b.intermediate, .output = output, .scratch = b.scratch}, *ffn.down,
+        plan(*ffn.down, rows, LinearEpilogue::None, nullptr, chunkRows));
 }
 
 } // namespace splash::ops

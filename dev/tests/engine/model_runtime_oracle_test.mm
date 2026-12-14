@@ -309,6 +309,25 @@ const OracleTokens kQwenTokens{
     .productionSeed = {248045, 846,   198,  2427,   38453, 494, 220, 16,   11,    4237, 1754,  1324, 321,  1141,
                        6163,   803,   383,  264,    491,   1500, 13, 14569, 2980, 488,  5372,  220,  17,   15,
                        15,     13,    248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271}};
+const OracleTokens kLfm3Tokens{
+    .vocabulary = 128000,
+    .thinkingPrompt = {124894, 124899, 23630, 207,    56140, 299,    4015,  34,   1068,  124900, 207,
+                       124899, 5922,   207,   3120,   1472,  8624,   1579,  1184, 229,   25,     309,
+                       229,    1697,   20,    1256,   3498,  1394,   734,   467,  8226,  9206,   1575,
+                       509,    5141,   22,    124900, 207,   124899, 63514, 207,  124901},
+    .thinkEnd = 124902,
+    .thinkingEnds = {std::vector<uint32_t>{124902},
+                     std::vector<uint32_t>{117289, 278, 5734, 893, 20, 358, 551, 310, 3118, 278, 5015, 2447, 383,
+                                           278, 6416, 5327, 1665, 318, 124902}},
+    .samplingSeed = {124894, 124899, 23630, 207,  56140, 299,    4015, 34,     1068,  8,     56140, 299,
+                     4015,   355,    1520,  310,  2552,  17255,  22,   13330,  2038,  12518, 1125,  278,
+                     4388,   20,     29059, 2868, 21474, 20,     1759, 45764,  21594, 20,    309,   63260,
+                     91526,  20,     26902, 20,   309,   32392,  296,  278,    2023,  5141,  22,    124900,
+                     207,    124899, 5922,  207,  35808, 124900, 207,  124899, 63514, 207,   124901},
+    .productionSeed = {124894, 124899, 23630, 207,    56140, 299,    4015,  34,  1068,   124900, 207,  124899,
+                       5922,   207,    8702,  33945,  487,   229,    25,    20,  4361,   1394,   1579, 309,
+                       851,    3478,   1653,  383,    267,   860,    2216,  22,  38765,  2531,   509,  5107,
+                       229,    585,    22,    124900, 207,   124899, 63514, 207, 124901, 124902, 207}};
 const OracleTokens kFlintTokens{
     .vocabulary = 150144,
     // <|user|>...<|assistant|><think>
@@ -367,6 +386,7 @@ uint32_t targetPaddingRows = 0;
 // sets with the target's texts: an image request's pixels are of that side.
 uint32_t imagePatchPixels = splash::ops::kImagePatchPixels;
 [[nodiscard]] const OracleTokens &oracleTokens(const model::ModelDescriptor &descriptor) {
+  if (std::holds_alternative<model::Lfm3Layout>(descriptor.target)) return kLfm3Tokens;
   if (std::holds_alternative<model::Inkling2LoopLayout>(descriptor.target)) return kInklingTokens;
   return std::holds_alternative<model::FlintLayout>(descriptor.target) ? kFlintTokens : kQwenTokens;
 }

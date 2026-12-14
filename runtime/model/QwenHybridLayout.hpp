@@ -96,6 +96,9 @@ struct QwenTargetDimensions {
   uint64_t slidingLayers = 0;
   uint64_t unrotatedLayers = 0;
   uint32_t fullAttentionPeriod = 0;
+  uint32_t firstAttentionLayer = 0;
+  uint32_t shortConvTaps = 0;
+  float normEpsilon = SPLASH_RMS_EPSILON;
   // The token whose row a DFlash2 draft's mask rows read
   // (dflash_config.mask_token_id). A family whose vocabulary keeps none for
   // it (Flint's) names instead the tokens its drafts choose theirs among,
@@ -203,12 +206,18 @@ struct QwenTargetDimensions {
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
+    if (shortConvTaps)
+      return layer >= firstAttentionLayer && (layer - firstAttentionLayer) % fullAttentionPeriod == 0;
     return fullAttentionPeriod && (layer + 1) % fullAttentionPeriod == 0;
   }
   [[nodiscard]] constexpr uint32_t attentionLayerCount() const noexcept {
+    if (shortConvTaps)
+      return (layers - firstAttentionLayer + fullAttentionPeriod - 1) / fullAttentionPeriod;
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
   }
-  [[nodiscard]] constexpr uint32_t gdnLayerCount() const noexcept { return layers - attentionLayerCount(); }
+  [[nodiscard]] constexpr uint32_t gdnLayerCount() const noexcept {
+    return shortConvTaps ? 0 : layers - attentionLayerCount();
+  }
   // Whether its drafts choose their mask token (firstDraftMaskToken).
   [[nodiscard]] constexpr bool draftChoosesMaskToken() const noexcept { return lastDraftMaskToken != 0; }
   // The tokens of its head's rows: vocabularyTokens, or every row.
@@ -357,7 +366,10 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .recurrentGroups = gdnValueHeads,
             .recurrentRows = gdnHeadDimension,
             .recurrentColumns = gdnHeadDimension,
-            .auxiliaryBytes = pleHistoryBytes() + indexerPendingBytes()};
+            .auxiliaryBytes = pleHistoryBytes() + indexerPendingBytes() +
+                              (shortConvTaps ? uint64_t{layers - attentionLayerCount()} * (shortConvTaps - 1) *
+                                                   hiddenSize * sizeof(float)
+                                             : 0)};
   }
   bool operator==(const QwenHybridLayout &) const = default;
 };

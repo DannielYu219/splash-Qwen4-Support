@@ -57,6 +57,10 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &l
   return loadQwen3_6MoeWeights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const Lfm3Layout &layout, const QwenTargetFiles &files) {
+  return loadLfm3Weights(backend, layout, files);
+}
+
 TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout, const QwenTargetFiles &files) {
   return loadFlintWeights(backend, layout, files);
 }
@@ -84,6 +88,8 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
 SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
 
 SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &) { return {}; }
+
+SparseRowStoreOptions streamedTableRows(const Lfm3Layout &) { return {}; }
 
 SparseRowStoreOptions streamedTableRows(const FlintLayout &) { return {}; }
 

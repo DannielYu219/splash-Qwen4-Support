@@ -60,7 +60,7 @@ inline void full_qkv_storage_phase(
   const bfloat value = query ? bfloat(0.0f) : source[KWidth + thread_index];
   const float inverse = rms_inverse_of_sums<HeadDim / 32>(element * element, HeadDim,
                                                           reductions, thread_index, lane,
-                                                          simd_group);
+                                                          simd_group, QHeads == 16 && KHeads == 4 && HeadDim == 128 ? 1e-5f : kRmsEpsilon);
   normalized[thread_index] =
       bfloat(element * inverse * float(weight[thread_index]));
   threadgroup_barrier(mem_flags::mem_threadgroup);

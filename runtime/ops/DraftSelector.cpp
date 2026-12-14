@@ -115,8 +115,11 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
   requireBytes(buffers.unary, workspace.unaryBytes, "draft candidate score");
   requireBytes(buffers.selectorHidden, queryRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
-  requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
-  requireBytes(codebooks.successor, codebook, "draft successor codebook");
+  params.direct = codebooks.direct;
+  if (!params.direct) {
+    requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
+    requireBytes(codebooks.successor, codebook, "draft successor codebook");
+  }
   requireBytes(buffers.chainTokens, uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t),
                "draft tree chain token");
   requireBytes(buffers.chainRates,
@@ -133,11 +136,10 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             params, {uint64_t{count} * kPositions * shards, 1, 1});
   graph.add("draft_select_edges",
-            {buffers.partialIds, buffers.partialValues, buffers.candidates,
-             buffers.unary, buffers.selectorHidden, codebooks.predecessor,
-             codebooks.successor},
-            params, {uint64_t{count} * kPositions, 1, 1},
-            {kEdgeThreads, 1, 1});
+            {buffers.partialIds, buffers.partialValues, buffers.candidates, buffers.unary, buffers.selectorHidden,
+             params.direct ? buffers.selectorHidden : codebooks.predecessor,
+             params.direct ? buffers.selectorHidden : codebooks.successor},
+            params, {uint64_t{count} * kPositions, 1, 1}, {kEdgeThreads, 1, 1});
   // A group's threads take the lattice's rows, one a position and
   // predecessor, before its first thread grows the tree.
   graph.add("draft_select_tree",
