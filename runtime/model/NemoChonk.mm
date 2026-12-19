@@ -139,6 +139,17 @@ float bf16ToFloat(uint16_t b) noexcept {
   return f;
 }
 
+float widenFloat8(uint8_t bits) {
+  const int exponent = (bits >> 3) & 15;
+  const int mantissa = bits & 7;
+  if (exponent == 15 && mantissa == 7) return std::numeric_limits<float>::quiet_NaN();
+  const float magnitude = exponent ? std::ldexp(float(8 + mantissa), exponent - 10)
+                                  : std::ldexp(float(mantissa), -9);
+  return bits & 0x80 ? -magnitude : magnitude;
+}
+
+float scaleFloat8(uint8_t exponent) noexcept { return std::ldexp(1.0f, int(exponent) - 127); }
+
 void quantizeBf16RowToSplitQ8(const uint16_t *src, int8_t *dstCode, uint16_t *dstScale, uint32_t in) noexcept {
   const uint32_t blocks = in / 32u;
   for (uint32_t b = 0; b < blocks; ++b) {
@@ -933,9 +944,22 @@ private:
 
   struct MatrixPart final {
     GgufTensor tensor;
+    const GgufTensor *scale = nullptr;
     uint32_t rows = 0;
     uint32_t gdpPermuteDim = 0;
   };
+
+  const GgufTensor *fp8Scale(const GgufFile &file, const GgufTensor &tensor, uint32_t rows, uint32_t in) const {
+    if (tensor.type != ggml::kF8_E4M3) return nullptr;
+    const std::string scaleName = tensor.name.ends_with(".weight")
+                                      ? tensor.name.substr(0, tensor.name.size() - 7) + ".scale"
+                                      : tensor.name + ".scale";
+    const GgufTensor *scale = file.find(scaleName);
+    if (!scale || scale->type != 24 || scale->dims.size() != 2 || scale->dims[0] != in / 32u ||
+        scale->dims[1] != rows)
+      throw WeightStoreError("missing or invalid FP8 scale for " + tensor.name);
+    return scale;
+  }
 
   MetalBuffer packBf16Parts(const GgufFile &file, const std::string &label, std::vector<MatrixPart> parts,
                              uint32_t totalRows, uint32_t in) {
@@ -954,7 +978,20 @@ private:
               std::vector<uint8_t> raw(part.tensor.bytes);
               readGgufRaw(file, part.tensor, raw);
               std::vector<uint16_t> tmp(partElems);
-              convertRawToBf16(part.tensor.type, raw.data(), tmp.data(), part.rows, in);
+              if (part.tensor.type == ggml::kF8_E4M3) {
+                if (!part.scale) throw WeightStoreError("missing FP8 scale for " + part.tensor.name);
+                std::vector<uint8_t> scales(part.scale->bytes);
+                readGgufRaw(file, *part.scale, scales);
+                for (uint32_t r = 0; r < part.rows; ++r)
+                  for (uint32_t c = 0; c < in; ++c) {
+                    const float value = widenFloat8(raw[uint64_t(r) * in + c]) *
+                                        scaleFloat8(scales[uint64_t(r) * (in / 32u) + c / 32u]);
+                    if (std::isnan(value)) throw WeightStoreError("FP8 NaN in " + part.tensor.name);
+                    tmp[uint64_t(r) * in + c] = floatToBf16(value);
+                  }
+              } else {
+                convertRawToBf16(part.tensor.type, raw.data(), tmp.data(), part.rows, in);
+              }
               if (part.gdpPermuteDim) {
                 permuteGdpRows(reinterpret_cast<const uint8_t *>(tmp.data()),
                                reinterpret_cast<uint8_t *>(dstBf16 + rowOff * in), part.gdpPermuteDim,
@@ -1014,7 +1051,20 @@ private:
               }
             } else {
               std::vector<uint16_t> bf(uint64_t{part.rows} * in);
-              convertRawToBf16(part.tensor.type, raw.data(), bf.data(), part.rows, in);
+              if (part.tensor.type == ggml::kF8_E4M3) {
+                if (!part.scale) throw WeightStoreError("missing FP8 scale for " + part.tensor.name);
+                std::vector<uint8_t> scales(part.scale->bytes);
+                readGgufRaw(file, *part.scale, scales);
+                for (uint32_t r = 0; r < part.rows; ++r)
+                  for (uint32_t c = 0; c < in; ++c) {
+                    const float value = widenFloat8(raw[uint64_t(r) * in + c]) *
+                                        scaleFloat8(scales[uint64_t(r) * (in / 32u) + c / 32u]);
+                    if (std::isnan(value)) throw WeightStoreError("FP8 NaN in " + part.tensor.name);
+                    bf[uint64_t(r) * in + c] = floatToBf16(value);
+                  }
+              } else {
+                convertRawToBf16(part.tensor.type, raw.data(), bf.data(), part.rows, in);
+              }
               std::vector<uint16_t> perm;
               const uint16_t *srcBase = bf.data();
               if (part.gdpPermuteDim) {
@@ -1047,11 +1097,12 @@ private:
   }
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
-    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
+    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
+    const GgufTensor *scale = fp8Scale(file, t, out, in);
     countTrunk(t.type, out, in);
     const bool useQ8 = quantizeTrunk_ || t.type == ggml::kQ8_0;
-    if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
-    return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
+    if (useQ8) return packQ8Parts(file, name + ".q8", {{t, scale, out, 0u}}, out, in);
+    return {packBf16Parts(file, name, {{t, scale, out, 0u}}, out, in), out, in};
   }
 
   ops::DraftHeadMatrix draftHead(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
@@ -1122,25 +1173,28 @@ private:
   Delta delta(const GgufFile &file, const std::string &p) {
     Delta result;
     const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[0]},
-                                   {ggml::kBF16, ggml::kQ8_0});
+                                   {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[1]},
-                                   {ggml::kBF16, ggml::kQ8_0});
+                                   {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[2]},
-                                   {ggml::kBF16, ggml::kQ8_0});
-    const auto &tg = requireTensor(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT}, {ggml::kBF16, ggml::kQ8_0});
+                                   {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
+    const auto &tg = requireTensor(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT},
+                                   {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &tb =
-        requireTensor(file, p + "ssm_beta.weight", {WIDE_WIDTH, GDP_HEADS * GDP_STEPS}, {ggml::kBF16, ggml::kQ8_0});
-    const auto &ta = requireTensor(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS}, {ggml::kBF16, ggml::kQ8_0});
+        requireTensor(file, p + "ssm_beta.weight", {WIDE_WIDTH, GDP_HEADS * GDP_STEPS},
+                      {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
+    const auto &ta = requireTensor(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS},
+                                   {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const bool anyQ8 = tq.type == ggml::kQ8_0 || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 ||
                        tg.type == ggml::kQ8_0 || tb.type == ggml::kQ8_0 || ta.type == ggml::kQ8_0;
     countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, GDP_PACKED_WIDTH, WIDE_WIDTH);
     std::vector<MatrixPart> parts{
-        {tq, ops::DeltaProduct::widths[0], 0u},
-        {tk, ops::DeltaProduct::widths[1], GDP_KEY},
-        {tv, ops::DeltaProduct::widths[2], GDP_VALUE},
-        {tg, GDP_OUTPUT, 0u},
-        {tb, GDP_HEADS * GDP_STEPS, 1u},
-        {ta, GDP_HEADS, 0u},
+        {tq, fp8Scale(file, tq, ops::DeltaProduct::widths[0], WIDE_WIDTH), ops::DeltaProduct::widths[0], 0u},
+        {tk, fp8Scale(file, tk, ops::DeltaProduct::widths[1], WIDE_WIDTH), ops::DeltaProduct::widths[1], GDP_KEY},
+        {tv, fp8Scale(file, tv, ops::DeltaProduct::widths[2], WIDE_WIDTH), ops::DeltaProduct::widths[2], GDP_VALUE},
+        {tg, fp8Scale(file, tg, GDP_OUTPUT, WIDE_WIDTH), GDP_OUTPUT, 0u},
+        {tb, fp8Scale(file, tb, GDP_HEADS * GDP_STEPS, WIDE_WIDTH), GDP_HEADS * GDP_STEPS, 1u},
+        {ta, fp8Scale(file, ta, GDP_HEADS, WIDE_WIDTH), GDP_HEADS, 0u},
     };
     if (quantizeTrunk_ || anyQ8) {
       result.input = packQ8Parts(file, p + "in_proj.q8", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH);
@@ -1209,13 +1263,15 @@ private:
   ops::SparseWeights sparse(const GgufFile &file, const std::string &p) {
     constexpr uint32_t query = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
     constexpr uint32_t kvikOut = SPARSE_MQA_WIDTH * 2u + SPARSE_INDEX_WIDTH;
-    const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, query}, {ggml::kBF16, ggml::kQ8_0});
-    const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
-    const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
+    const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, query}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
+    const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
+    const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &tik =
-        requireTensor(file, p + "indexer.attn_k.weight", {WIDE_WIDTH, SPARSE_INDEX_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
+        requireTensor(file, p + "indexer.attn_k.weight", {WIDE_WIDTH, SPARSE_INDEX_WIDTH},
+                      {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &th =
-        requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS}, {ggml::kF32, ggml::kBF16});
+        requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
+                      {ggml::kF32, ggml::kBF16, ggml::kF8_E4M3});
     const bool kvikQ8 = quantizeTrunk_ || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0;
     const bool qQ8 = quantizeTrunk_ || tq.type == ggml::kQ8_0;
     countTrunk((tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0) ? ggml::kQ8_0 : ggml::kBF16,
@@ -1227,7 +1283,9 @@ private:
       return buf ? backend_->view(buf, off, len) : MetalBuffer{};
     };
     TextMatrix kvik, kMat, vMat, ikMat;
-    std::vector<MatrixPart> kvikParts{{tk, SPARSE_MQA_WIDTH, 0u}, {tv, SPARSE_MQA_WIDTH, 0u}, {tik, SPARSE_INDEX_WIDTH, 0u}};
+    std::vector<MatrixPart> kvikParts{{tk, fp8Scale(file, tk, SPARSE_MQA_WIDTH, WIDE_WIDTH), SPARSE_MQA_WIDTH, 0u},
+                                      {tv, fp8Scale(file, tv, SPARSE_MQA_WIDTH, WIDE_WIDTH), SPARSE_MQA_WIDTH, 0u},
+                                      {tik, fp8Scale(file, tik, SPARSE_INDEX_WIDTH, WIDE_WIDTH), SPARSE_INDEX_WIDTH, 0u}};
     if (kvikQ8) {
       kvik = packQ8Parts(file, p + "kv_ik.q8", std::move(kvikParts), kvikOut, WIDE_WIDTH);
       auto sliceQ8 = [&](uint32_t rowOff, uint32_t rows) -> TextMatrix {
@@ -1250,13 +1308,16 @@ private:
 
     TextMatrix qMat, headsMat, qHeadsMat{};
     if (qQ8) {
-      qMat = packQ8Parts(file, p + "attn_q.q8", {{tq, query, 0u}}, query, WIDE_WIDTH);
-      headsMat = {packBf16Parts(file, p + "indexer.proj.bf16", {{th, SPARSE_INDEX_HEADS, 0u}}, SPARSE_INDEX_HEADS,
+      qMat = packQ8Parts(file, p + "attn_q.q8", {{tq, fp8Scale(file, tq, query, WIDE_WIDTH), query, 0u}}, query, WIDE_WIDTH);
+      headsMat = {packBf16Parts(file, p + "indexer.proj.bf16",
+                                {{th, fp8Scale(file, th, SPARSE_INDEX_HEADS, WIDE_WIDTH), SPARSE_INDEX_HEADS, 0u}},
+                                SPARSE_INDEX_HEADS,
                                 WIDE_WIDTH),
                   SPARSE_INDEX_HEADS, WIDE_WIDTH};
     } else {
       auto qhBuf = packBf16Parts(file, p + "q_heads.weight",
-                                 {{tq, query, 0u}, {th, SPARSE_INDEX_HEADS, 0u}}, query + SPARSE_INDEX_HEADS, WIDE_WIDTH);
+                                  {{tq, fp8Scale(file, tq, query, WIDE_WIDTH), query, 0u}, {th, nullptr, SPARSE_INDEX_HEADS, 0u}},
+                                  query + SPARSE_INDEX_HEADS, WIDE_WIDTH);
       const uint64_t qBytes = uint64_t{query} * WIDE_WIDTH * 2u;
       const uint64_t hBytes = uint64_t{SPARSE_INDEX_HEADS} * WIDE_WIDTH * 2u;
       qMat = {viewOrEmpty(qhBuf, 0, qBytes), query, WIDE_WIDTH};
@@ -1371,11 +1432,11 @@ private:
     const bool downQ8 = quantizeTrunk_ || td.type == ggml::kQ8_0;
     TextMatrix gateMat, downMat, gateDownMat{};
     if (downQ8) {
-      gateMat = {packBf16Parts(file, p + "ffn_gate_inp.bf16", {{tg, LATENT_EXPERTS, 0u}}, LATENT_EXPERTS, WIDE_WIDTH),
+      gateMat = {packBf16Parts(file, p + "ffn_gate_inp.bf16", {{tg, nullptr, LATENT_EXPERTS, 0u}}, LATENT_EXPERTS, WIDE_WIDTH),
                  LATENT_EXPERTS, WIDE_WIDTH};
-      downMat = packQ8Parts(file, p + "ffn_latent_down.q8", {{td, LATENT_WIDTH, 0u}}, LATENT_WIDTH, WIDE_WIDTH);
+      downMat = packQ8Parts(file, p + "ffn_latent_down.q8", {{td, nullptr, LATENT_WIDTH, 0u}}, LATENT_WIDTH, WIDE_WIDTH);
     } else {
-      auto gdBuf = packBf16Parts(file, p + "gate_down.weight", {{tg, LATENT_EXPERTS, 0u}, {td, LATENT_WIDTH, 0u}},
+      auto gdBuf = packBf16Parts(file, p + "gate_down.weight", {{tg, nullptr, LATENT_EXPERTS, 0u}, {td, nullptr, LATENT_WIDTH, 0u}},
                                  LATENT_EXPERTS + LATENT_WIDTH, WIDE_WIDTH);
       const uint64_t gBytes = uint64_t{LATENT_EXPERTS} * WIDE_WIDTH * 2u;
       const uint64_t dBytes = uint64_t{LATENT_WIDTH} * WIDE_WIDTH * 2u;

@@ -120,7 +120,7 @@ def companion_named(name):
     quant) or an importance matrix (imatrix*.gguf, *-imatrix.gguf, or
     *.imatrix.gguf as mradermacher names theirs). Neither is a target."""
     stem = Path(name).stem.lower()
-    return stem.startswith(("mtp-", "imatrix")) or stem.endswith(
+    return stem.startswith(("mtp-", "imatrix")) or stem.endswith(("-mtp", ".mtp")) or stem.endswith(
         (".imatrix", "-imatrix")
     )
 
@@ -769,7 +769,8 @@ def select_mtp(repo, target_header, target_folder=""):
             continue
         folder, sep, filename = name.rpartition("/")
         parent = folder + sep
-        if parent not in prefixes or not filename.lower().startswith("mtp-"):
+        stem = Path(filename).stem.lower()
+        if parent not in prefixes or not (stem.startswith("mtp-") or stem.endswith(("-mtp", ".mtp"))):
             continue
         candidates.append((prefixes.index(parent), name))
     if not candidates:
@@ -777,7 +778,7 @@ def select_mtp(repo, target_header, target_folder=""):
     candidates.sort()
     trunk_type = target_header.tensors.get("blk.0.ffn_up.weight")
     preferred = ("Q8_0", "BF16") if trunk_type == 8 else ("BF16", "Q8_0")
-    usable = {precision: [] for precision in preferred}
+    usable = {precision: [] for precision in (*preferred, "F8_E4M3")}
     for _, name in candidates:
         try:
             with repo.open(name) as stream:
@@ -795,6 +796,8 @@ def select_mtp(repo, target_header, target_folder=""):
     for precision in preferred:
         if usable[precision]:
             return usable[precision][0]
+    if usable["F8_E4M3"]:
+        return usable["F8_E4M3"][0]
     return None
 
 

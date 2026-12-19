@@ -341,7 +341,10 @@ def _inspect(target, mmproj, language_only, scratch):
             if (
                 entry.is_file()
                 and entry.name.endswith(".gguf")
-                and entry.name.lower().startswith("mtp-")
+                and (
+                    entry.name.lower().startswith("mtp-")
+                    or entry.stem.lower().endswith(("-mtp", ".mtp"))
+                )
             ):
                 key = prefix + entry.name
                 files.setdefault(key, entry)
