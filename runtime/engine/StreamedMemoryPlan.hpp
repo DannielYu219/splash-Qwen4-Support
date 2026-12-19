@@ -67,6 +67,10 @@ struct StreamedMemoryInputs final {
   // The runtime's lanes, whose floors the hot block cache holds at most and
   // whose states the SSD cache's room holds beside active KV.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // NemoChonk can keep only one routed-expert slot per layer at its automatic
+  // floor; those slots remain the store's hard minimum while the rest reloads
+  // from disk on demand.
+  bool aggressiveExpertEviction = false;
 };
 
 // The stores the plan streams the parts through, zero for a part that loads
@@ -92,7 +96,7 @@ struct StreamedMemoryPlan final {
 // The share of its slots an automatic routed experts' store keeps as its
 // floor: all of them where the run's KV can spill, which gives memory back
 // instead while every chunk the store gives up costs expert reads from the
-// SSD until it regrows; otherwise model::kExpertFloorShare (0.85).
+// SSD until it regrows; otherwise model::kExpertFloorShare (0.60).
 [[nodiscard]] constexpr double expertFloorShare(bool spills) noexcept {
   return spills ? 1.0 : model::kExpertFloorShare;
 }

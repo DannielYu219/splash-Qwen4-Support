@@ -42,7 +42,7 @@ struct NemoFilteredLogits final {
 struct NemoExpertStreaming final {
   // 0 disables streaming (all routed experts stay resident).
   uint64_t memoryBytes = 0;
-  // Minimum floor retained under pressure (0 -> automatic 85% floorShare).
+  // Minimum floor retained under pressure (0 -> automatic floorShare).
   uint64_t floorBytes = 0;
 };
 

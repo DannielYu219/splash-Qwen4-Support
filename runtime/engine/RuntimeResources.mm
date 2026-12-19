@@ -882,9 +882,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .kvSlotBytes = kvSlotBytes,
          .stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes),
          .activeLimitBytes = activeLimitBytes,
-         .cachedStateBytes = stateBytes,
-         .groupPages = groupPages,
-         .lanes = lanes});
+          .cachedStateBytes = stateBytes,
+          .groupPages = groupPages,
+          .lanes = lanes,
+          .aggressiveExpertEviction = config.model.name == "NemoChonk-Nano-95B-A7B"});
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
@@ -1251,7 +1252,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // floor is another (keepsFloor). The plan holds the store at its cap
     // whatever its floor, and is made again with it. The stores are final
     // now, and the start reports them.
-    const double servedShare = expertFloorShare(memoryPlan.breakdown().kvSpill.enabled);
+    const double servedShare = config.model.name == "NemoChonk-Nano-95B-A7B"
+                                   ? 0.0
+                                   : expertFloorShare(memoryPlan.breakdown().kvSpill.enabled);
     if (!keepsFloor(loadOptions, servedShare, streamable)) {
       loadOptions.expertFloorShare = servedShare;
       load(true);

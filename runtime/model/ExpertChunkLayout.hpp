@@ -31,7 +31,7 @@ namespace splash::model {
 
 // The share of its slots a streamed size's floor holds where the model's
 // plan sets no other (ExpertStoreOptions::floorShare).
-inline constexpr double kExpertFloorShare = 0.85;
+inline constexpr double kExpertFloorShare = 0.60;
 // About the most bytes an elastic chunk takes by default, unless the size
 // needs larger ones to fit the expert kernels' table (MOE_EXPERT_MAX_CHUNKS).
 inline constexpr uint64_t kExpertElasticChunkBytes = 1ULL << 30;
