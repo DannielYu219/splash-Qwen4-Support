@@ -2,6 +2,7 @@
 
 #include "model/GgufFile.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/GgufSingleTensor.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/Model.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -765,7 +766,10 @@ public:
   GgufLoader(const GgufFile &target, const GgufFile *mtp, WeightImages *storage, MetalBackend *backend = nullptr,
              bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr)
       : target_(target), mtp_(mtp), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
-        streamSources_(streamSources) {}
+        streamSources_(streamSources), quantizedLinear_(backend ? std::make_unique<ops::Linear>(
+                                                                  backend->capabilities(), ops::Int8Activations::Off,
+                                                                  ops::StepKind::Prefill)
+                                                                : nullptr) {}
 
   [[nodiscard]] gguf::WeightModes weightModes() const noexcept {
     return {originalBytes_, autoBytes_, originalBytes_ != autoBytes_};
@@ -850,8 +854,32 @@ private:
   MetalBackend *backend_;
   bool quantizeTrunk_;
   std::vector<std::vector<LatentExpertSource>> *streamSources_;
+  std::unique_ptr<ops::Linear> quantizedLinear_;
   uint64_t originalBytes_ = 0;
   uint64_t autoBytes_ = 0;
+
+  TextMatrix quantizedMatrix(const GgufFile &file, const GgufTensor &tensor, const std::string &name, uint32_t out,
+                             uint32_t in) {
+    if (!storage_ || !backend_) throw WeightStoreError("quantized NemoChonk weights require a load backend");
+    WeightFile image = loadGgufQuantizedTensor(*backend_, *storage_, file, tensor, "target/quantized", name, out, in);
+    auto projection = std::make_shared<ops::Projection>(readBlockProjection(image, out, in, name));
+    image.finish();
+    TextMatrix result;
+    result.outputs = out;
+    result.inputs = in;
+    result.projection = std::move(projection);
+    if (!quantizedLinear_) throw WeightStoreError("quantized NemoChonk weights require a load backend");
+    const auto scratch = quantizedLinear_->scratchSize(result.projection->shape(), 8192);
+    const auto alloc = [&](uint64_t bytes, std::string_view label) {
+      return bytes ? backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, label) : MetalBuffer{};
+    };
+    result.scratch.input = alloc(scratch.input, name + " scratch input");
+    result.scratch.sums = alloc(scratch.sums, name + " scratch sums");
+    result.scratch.partials = alloc(scratch.partials, name + " scratch partials");
+    result.scratch.counters = alloc(scratch.counters, name + " scratch counters");
+    result.scratch.rotated = alloc(scratch.rotated, name + " scratch rotated");
+    return result;
+  }
 
   void countFixed(uint64_t bytes) noexcept {
     originalBytes_ += bytes;
@@ -1097,7 +1125,12 @@ private:
   }
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
-    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
+    const GgufTensor &t = file.require(name);
+    if (t.type != ggml::kBF16 && t.type != ggml::kF32 && t.type != ggml::kF16 && t.type != ggml::kQ8_0 &&
+        t.type != ggml::kF8_E4M3) {
+      return quantizedMatrix(file, t, name, out, in);
+    }
+    requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3, ggml::kF32, ggml::kF16});
     const GgufTensor *scale = fp8Scale(file, t, out, in);
     countTrunk(t.type, out, in);
     const bool useQ8 = quantizeTrunk_ || t.type == ggml::kQ8_0;

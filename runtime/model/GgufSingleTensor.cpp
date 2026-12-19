@@ -1,0 +1,34 @@
+#include "model/GgufSingleTensor.hpp"
+
+#include "model/GgufPreparation.hpp"
+#include "model/GgufImageLayout.hpp"
+
+#include <functional>
+#include <memory>
+#include <stdexcept>
+
+namespace splash::model {
+
+WeightFile loadGgufQuantizedTensor(metal::MetalBackend &backend, WeightImages &images, const GgufFile &file,
+                                   const GgufTensor &tensor, std::string_view component, std::string_view label,
+                                   uint32_t outputSize, uint32_t inputSize) {
+  if (tensor.dims.size() != 2 || tensor.dims[0] != inputSize || tensor.dims[1] != outputSize)
+    throw GgufError("unexpected GGUF shape for " + tensor.name);
+  const uint32_t format = gguf_format_of(tensor.type);
+  if (format >= GGUF_FMT_COUNT || format == GGUF_FMT_COUNT ||
+      format == GGUF_FMT_BF16 || format == GGUF_FMT_F16)
+    throw GgufError("GGUF tensor is not a native quantized matrix: " + tensor.name);
+  const uint64_t rows = tensor.rows();
+  const uint64_t rowBytes = tensor.bytes / rows;
+  if (!rowBytes || tensor.bytes % rows) throw GgufError("invalid GGUF row bytes for " + tensor.name);
+
+  gguf::TensorRows source{tensor.name, tensor.type, tensor.offset, rows, rowBytes, {}, &file.source(tensor.file)};
+  gguf::ImageBuilder builder(std::string(component), 0, 0);
+  gguf::Repack repack = builder.planes(format, rows, inputSize, std::string(label));
+  repack.sources.push_back(std::move(source));
+  builder.repack(std::move(repack));
+  auto plan = std::make_shared<gguf::Image>(builder.finish());
+  return loadImage(backend, images, component, std::move(plan), [&file] { file.source(0).checkUnchanged(); });
+}
+
+} // namespace splash::model

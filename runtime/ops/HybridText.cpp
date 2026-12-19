@@ -26,7 +26,8 @@ uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
 }
 
 HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context)
-    : backend_(backend), linear_(backend.capabilities()), capacity_(rows), context_(context) {
+    : backend_(backend), linear_(backend.capabilities()), quantizedLinear_(backend.capabilities(), Int8Activations::Off,
+                                                                          StepKind::Prefill), capacity_(rows), context_(context) {
   if (!rows || rows > 8192 || !context || context > 1048576)
     throw std::invalid_argument("invalid hybrid workspace");
   const auto bytes = [&](uint64_t size) {
@@ -42,6 +43,7 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   prediction = matrix(WIDE_WIDTH);
   shortcut = matrix(WIDE_WIDTH);
   update = matrix(WIDE_WIDTH);
+  quantInputScratch_ = bytes(quantizedLinear_.scratchSize({.outputSize = WIDE_WIDTH, .inputSize = WIDE_WIDTH}, rows).input);
   zeros_ = bytes(GDP_PACKED_WIDTH * 2);
   std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
   // Mixer, shared FFN and expert projections execute in sequence. Routing
@@ -115,12 +117,22 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
 }
 
+void HybridText::project(CommandGraph &graph, const Projection &projection, const MetalBuffer &input,
+                         const MetalBuffer &out, uint32_t rows, LinearScratch scratch, bool floatOutput) const {
+  (void)floatOutput;
+  quantizedLinear_.addProjection(graph, input, projection, out, rows, scratch, rows);
+}
+
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
                          uint32_t rows, bool floatOutput, TextEpilogue epilogue) const {
   if (!rows || rows > capacity_ || !m.outputs || !m.inputs || m.inputs % 4 || m.inputs > 12288 || m.outputs > 262144)
     throw std::invalid_argument("invalid hybrid projection");
   if (epilogue != TextEpilogue::None && (floatOutput || rows > 8 || m.inputs % 8 != 0))
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
+  if (m.projection) {
+    project(graph, *m.projection, x, out, rows, m.scratch, floatOutput);
+    return;
+  }
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
   if (m.isQ8()) {

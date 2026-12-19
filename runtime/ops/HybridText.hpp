@@ -4,6 +4,7 @@
 #include "metal/abi/LatentExperts.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
+#include "ops/Linear.hpp"
 
 #include <functional>
 #include <memory>
@@ -24,6 +25,8 @@ struct TextMatrix final {
   // Optional symmetric block-32 Q8_0 BF16 scales [outputs, inputs/32]; when
   // set, `values` stores int8 codes [outputs, inputs] instead of BF16 weights.
   metal::MetalBuffer scales{};
+  std::shared_ptr<const Projection> projection{};
+  LinearScratch scratch{};
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
 };
 
@@ -110,6 +113,10 @@ public:
   void project(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false,
                TextEpilogue epilogue = TextEpilogue::None) const;
+  // Run one native GGUF projection without converting its weight planes.
+  void project(metal::CommandGraph &graph, const Projection &projection, const metal::MetalBuffer &input,
+               const metal::MetalBuffer &out, uint32_t rows, LinearScratch scratch = {},
+               bool floatOutput = false) const;
   void projectSplitF32Bf16(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                            const metal::MetalBuffer &outF32, const metal::MetalBuffer &outBf16, uint32_t out0,
                            uint32_t out1, uint32_t rows) const;
@@ -164,11 +171,13 @@ public:
   metal::MetalBuffer prediction;
 
   metal::MetalBuffer streams, input, shortcut, update, pages;
+  metal::MetalBuffer quantInputScratch_, quantSumsScratch_, quantPartialsScratch_, quantCountersScratch_;
   DeltaProductBuffers delta;
 
 private:
   metal::MetalBackend &backend_;
   DenseLinear linear_;
+  Linear quantizedLinear_;
   uint32_t capacity_, context_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
