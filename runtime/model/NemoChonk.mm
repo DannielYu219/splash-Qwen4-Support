@@ -1864,8 +1864,8 @@ public:
     if (storage_.released() || storage_.writing()) {
       if (!storage_.restore(admit)) return false;
     }
-    if (store_ && store_->released()) return store_->restore(admit);
-    if (genericStore_ && genericStore_->released()) return genericStore_->restore(admit);
+    if (store_ && store_->released() && !store_->restore(admit)) return false;
+    if (genericStore_ && genericStore_->released() && !genericStore_->restore(admit)) return false;
     return true;
   }
   [[nodiscard]] bool writing() const noexcept override { return storage_.writing(); }
