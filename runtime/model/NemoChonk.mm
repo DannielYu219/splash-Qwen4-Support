@@ -930,6 +930,27 @@ private:
       throw WeightStoreError("unsupported GGUF type " + ggmlTypeName(tensor.type) + " for " + name);
     countFixed(tensor.bytes);
     std::shared_ptr<ops::Projection> projection;
+    if (out < QUANT_TILE_ROWS) {
+      if (!storage_ || !backend_) {
+        auto segment = ops::QuantizedSegment::rows(format, out, in, {});
+        projection = std::make_shared<ops::Projection>(ops::Projection(out, in, ops::BlockWeights{{segment}}));
+      } else {
+        const uint64_t rowBytes = tensor.bytes / tensor.rows();
+        if (!rowBytes || tensor.bytes != uint64_t{out} * rowBytes)
+          throw WeightStoreError("invalid row-packed low-bit matrix " + name);
+        MetalBuffer rows = storage_->loadBuffer(name + ".native-rows", tensor.bytes,
+                                                 [&file, tensor](std::span<uint8_t> dst, const MetalBuffer &) {
+          readGgufRaw(file, tensor, dst);
+        });
+        auto segment = ops::QuantizedSegment::rows(format, out, in, rows);
+        projection = std::make_shared<ops::Projection>(ops::Projection(out, in, ops::BlockWeights{{segment}}));
+      }
+      TextMatrix result;
+      result.outputs = out;
+      result.inputs = in;
+      result.projection = std::move(projection);
+      return result;
+    }
     if (storage_ && backend_) {
       WeightFile image = loadGgufQuantizedTensor(*backend_, *storage_, file, tensor, "quantized", name, out, in);
       projection = std::make_shared<ops::Projection>(readBlockProjection(image, out, in, name));
@@ -1004,8 +1025,8 @@ private:
 
   MetalBuffer hcLogits(const GgufFile &file, const std::string &name, HcTransform kind) {
     const GgufTensor &t = (kind == HcTransform::MixDiag)
-                              ? requireTensor(file, name, {3, 3}, {ggml::kF32, ggml::kBF16})
-                              : requireTensor(file, name, {3}, {ggml::kF32, ggml::kBF16});
+                              ? requireTensor(file, name, {3, 3}, {ggml::kF32, ggml::kBF16, ggml::kF16})
+                              : requireTensor(file, name, {3}, {ggml::kF32, ggml::kBF16, ggml::kF16});
     countFixed(6u);
     if (!storage_) return {};
     return storage_->loadBuffer(name + ".logit", 6u, [&file, t, kind](std::span<uint8_t> dst, const MetalBuffer &) {
@@ -1015,6 +1036,9 @@ private:
       std::array<float, 9> vals{};
       if (t.type == ggml::kF32) {
         std::memcpy(vals.data(), raw.data(), n * sizeof(float));
+      } else if (t.type == ggml::kF16) {
+        const auto *f16 = reinterpret_cast<const uint16_t *>(raw.data());
+        for (size_t i = 0; i < n; ++i) vals[i] = fp16ToFloat(f16[i]);
       } else {
         const auto *bf = reinterpret_cast<const uint16_t *>(raw.data());
         for (size_t i = 0; i < n; ++i) vals[i] = bf16ToFloat(bf[i]);
@@ -1205,6 +1229,13 @@ private:
   }
 
   ops::DraftHeadMatrix draftHead(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
+    const GgufTensor &source = file.require(name);
+    if (source.columns() != in || source.rows() != out)
+      throw WeightStoreError("unexpected GGUF draft head shape for " + name);
+    if (source.type != ggml::kBF16 && source.type != ggml::kQ8_0) {
+      TextMatrix native = quantizedMatrix(file, source, name, out, in);
+      return {{}, {}, out, in, native.projection};
+    }
     const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
     const uint64_t codeBytes = uint64_t{out} * (in / 2u);
     const uint64_t scaleBytes = uint64_t{out} * (in / 32u) * 2u;
@@ -1403,7 +1434,8 @@ private:
              type != ggml::kF16 && type != ggml::kQ8_0 && type != ggml::kF8_E4M3;
     };
     if (nativeQuantized(qSource.type) || nativeQuantized(kSource.type) || nativeQuantized(vSource.type) ||
-        nativeQuantized(ikSource.type)) {
+        nativeQuantized(ikSource.type) || nativeQuantized(file.require(p + "indexer.proj.weight").type) ||
+        file.require(p + "indexer.proj.weight").type == ggml::kQ8_0) {
       ops::SparseWeights result;
       result.q = nativeQuantized(qSource.type) ? quantizedMatrix(file, qSource, p + "attn_q.weight", query, WIDE_WIDTH)
                                                 : trunkMatrix(file, p + "attn_q.weight", query, WIDE_WIDTH);
@@ -1419,10 +1451,12 @@ private:
       result.indexK = nativeQuantized(ikSource.type)
                           ? quantizedMatrix(file, ikSource, p + "indexer.attn_k.weight", SPARSE_INDEX_WIDTH, WIDE_WIDTH)
                           : trunkMatrix(file, p + "indexer.attn_k.weight", SPARSE_INDEX_WIDTH, WIDE_WIDTH);
-      const auto &heads = requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
-                                        {ggml::kF32, ggml::kBF16});
-      result.heads = {tensorBf16(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
-                                 SPARSE_INDEX_HEADS, WIDE_WIDTH), SPARSE_INDEX_HEADS, WIDE_WIDTH};
+      const GgufTensor &heads = file.require(p + "indexer.proj.weight");
+      if (nativeQuantized(heads.type) || heads.type == ggml::kQ8_0)
+        result.heads = quantizedMatrix(file, heads, p + "indexer.proj.weight", SPARSE_INDEX_HEADS, WIDE_WIDTH);
+      else
+        result.heads = {tensorBf16(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
+                                   SPARSE_INDEX_HEADS, WIDE_WIDTH), SPARSE_INDEX_HEADS, WIDE_WIDTH};
       result.normQ = tensorBf16(file, p + "indexer.q_norm.weight", {WIDE_WIDTH}, 1u, WIDE_WIDTH);
       result.biasQ = tensorBf16(file, p + "indexer.q_norm.bias", {WIDE_WIDTH}, 1u, WIDE_WIDTH);
       result.normK = tensorBf16(file, p + "indexer.k_norm.weight", {SPARSE_INDEX_WIDTH}, 1u, SPARSE_INDEX_WIDTH);

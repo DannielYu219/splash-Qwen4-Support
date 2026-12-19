@@ -7,6 +7,7 @@
 #include "ops/Embedding.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
+#include "metal/abi/RowCopy.h"
 
 #include <functional>
 #include <memory>
@@ -35,6 +36,7 @@ struct TextMatrix final {
 struct DraftHeadMatrix final {
   metal::MetalBuffer codes, scales;
   uint32_t outputs, inputs;
+  std::shared_ptr<const Projection> projection{};
 };
 
 struct WideReader final {
@@ -182,7 +184,9 @@ public:
 
   metal::MetalBuffer streams, input, shortcut, update, pages;
   metal::MetalBuffer quantizedOutput_;
-  metal::MetalBuffer quantInputScratch_, quantSumsScratch_, quantPartialsScratch_, quantCountersScratch_;
+  mutable metal::MetalBuffer quantInputScratch_, quantSumsScratch_, quantPartialsScratch_, quantCountersScratch_;
+  mutable metal::MetalBuffer quantRotatedScratch_;
+  metal::MetalBuffer quantizedLogitsScratch_;
   MoeScratch latentMoeScratch_;
   MoeShape latentMoeShape_{};
   DeltaProductBuffers delta;

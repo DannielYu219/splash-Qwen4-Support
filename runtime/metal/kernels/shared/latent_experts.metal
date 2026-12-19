@@ -1328,6 +1328,72 @@ kernel void text_logits_row_argmax(device const float *logits [[buffer(0)]], dev
   }
 }
 
+kernel void text_logits_quantized_argmax(device const float *logits [[buffer(0)]],
+                                         device float *best_values [[buffer(1)]],
+                                         device uint *best_indices [[buffer(2)]],
+                                         constant TextArgmaxParams &p [[buffer(3)]],
+                                         uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_val[8];
+  threadgroup uint sg_idx[8];
+  const ulong seed = ulong(p.seed_lo) | (ulong(p.seed_hi) << 32);
+  const device float *row_logits = logits;
+  const uint groups = (p.outputs + 255u) / 256u;
+  float best = -INFINITY;
+  uint best_idx = UINT_MAX;
+  for (uint col = group * 256u + sg * 32u + lane; col < p.outputs; col += groups * 256u) {
+    if (!text_token_allowed(col, p.allow_mask)) continue;
+    const float value = row_logits[col];
+    const float score = p.inv_temperature > 0.0f ? value * p.inv_temperature + text_gumbel(seed, col) : value;
+    if (score > best || (score == best && col < best_idx)) { best = score; best_idx = col; }
+  }
+  const float group_best = simd_max(best);
+  const uint group_idx = simd_min(best == group_best ? best_idx : UINT_MAX);
+  if (!lane) { sg_val[sg] = group_best; sg_idx[sg] = group_idx; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane) {
+    float value = sg_val[0]; uint index = sg_idx[0];
+    for (uint s = 1; s < 8u; ++s)
+      if (sg_val[s] > value || (sg_val[s] == value && sg_idx[s] < index)) { value = sg_val[s]; index = sg_idx[s]; }
+    best_values[group] = value; best_indices[group] = index;
+  }
+}
+
+kernel void text_logits_quantized_argmax_batch(device const float *logits [[buffer(0)]],
+                                               device const TextDraftRowParams *row_params [[buffer(1)]],
+                                               device float *best_values [[buffer(2)]],
+                                               device uint *best_indices [[buffer(3)]],
+                                               constant TextLogitsArgmaxParams &p [[buffer(4)]],
+                                               uint2 group [[threadgroup_position_in_grid]],
+                                               uint lane [[thread_index_in_simdgroup]],
+                                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_val[8];
+  threadgroup uint sg_idx[8];
+  const uint row = group.y;
+  const TextDraftRowParams rp = row_params[row];
+  const ulong seed = ulong(rp.seed_lo) | (ulong(rp.seed_hi) << 32);
+  const device float *row_logits = logits + ulong(row) * p.outputs;
+  float best = -INFINITY;
+  uint best_idx = UINT_MAX;
+  for (uint col = group.x * 256u + sg * 32u + lane; col < p.outputs; col += p.groups * 256u) {
+    if (!text_token_allowed(col, rp.allow_mask)) continue;
+    const float value = row_logits[col];
+    const float score = rp.inv_temperature > 0.0f ? value * rp.inv_temperature + text_gumbel(seed, col) : value;
+    if (score > best || (score == best && col < best_idx)) { best = score; best_idx = col; }
+  }
+  const float group_best = simd_max(best);
+  const uint group_idx = simd_min(best == group_best ? best_idx : UINT_MAX);
+  if (!lane) { sg_val[sg] = group_best; sg_idx[sg] = group_idx; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane) {
+    float value = sg_val[0]; uint index = sg_idx[0];
+    for (uint s = 1; s < 8u; ++s)
+      if (sg_val[s] > value || (sg_val[s] == value && sg_idx[s] < index)) { value = sg_val[s]; index = sg_idx[s]; }
+    best_values[ulong(row) * p.groups + group.x] = value;
+    best_indices[ulong(row) * p.groups + group.x] = index;
+  }
+}
+
 kernel void prediction_argmax_pairs(device const float *values [[buffer(0)]], device const uint *indices [[buffer(1)]],
                                     device uint *out [[buffer(2)]], constant TextArgmaxReduceParams &p [[buffer(3)]],
                                     uint2 group [[threadgroup_position_in_grid]],

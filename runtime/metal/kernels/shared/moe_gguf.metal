@@ -332,6 +332,12 @@ template [[host_name("moe_expert_gguf_m8_gate_up_s0_softcap4_25")]] kernel MoeEx
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
 template [[host_name("moe_expert_gguf_m8_gate_up_s0_square")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 0, MoeSquareGate, 1>;
+template [[host_name("moe_expert_gguf_m16_gate_up_s0_square")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<16, 1, 0, MoeSquareGate, 1>;
+template [[host_name("moe_expert_gguf_m32_gate_up_s0_square")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 0, MoeSquareGate, 1>;
+template [[host_name("moe_expert_gguf_m64_gate_up_s0_square")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<64, 1, 0, MoeSquareGate, 1>;
 template [[host_name("moe_expert_gguf_m32_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
 template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel

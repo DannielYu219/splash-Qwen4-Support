@@ -119,6 +119,12 @@ struct TextLogitsArgmaxParams {
   uint32_t groups;
 };
 
+struct TextQuantizedArgmaxParams {
+  uint32_t inputs;
+  uint32_t outputs;
+  uint32_t rows;
+};
+
 struct TextPackCacheParams {
   uint32_t width;
   uint32_t lanes;

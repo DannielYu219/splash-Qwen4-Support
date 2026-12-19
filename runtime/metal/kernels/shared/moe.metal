@@ -228,7 +228,7 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
 
 // NemoChonk's 512-expert biased sigmoid router. Selection uses the bias,
 // while the routing weights remain the normalized unbiased sigmoid scores.
-kernel void moe_route_select_f32_sigmoid_biased_s0_e512(device const float *scores [[buffer(0)]],
+kernel void moe_route_select_f32_e512_sigmoid_biased_s0(device const float *scores [[buffer(0)]],
                                                          device const float *bias [[buffer(1)]],
                                                          device uint *selected [[buffer(2)]],
                                                          device float *routing_weights [[buffer(3)]],

@@ -44,12 +44,8 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   shortcut = matrix(WIDE_WIDTH);
   update = matrix(WIDE_WIDTH);
   predictionEmbedding_ = matrix(WIDE_WIDTH);
+  quantizedLogitsScratch_ = bytes(uint64_t{16} * 262144u * sizeof(float));
   quantizedOutput_ = matrix(GDP_PACKED_WIDTH);
-  const auto quantScratch = quantizedLinear_.scratchSize({.outputSize = 12288, .inputSize = 12288}, rows);
-  quantInputScratch_ = quantScratch.input ? bytes(quantScratch.input) : MetalBuffer{};
-  quantSumsScratch_ = quantScratch.sums ? bytes(quantScratch.sums) : MetalBuffer{};
-  quantPartialsScratch_ = quantScratch.partials ? bytes(quantScratch.partials) : MetalBuffer{};
-  quantCountersScratch_ = quantScratch.counters ? bytes(quantScratch.counters) : MetalBuffer{};
   latentMoeShape_ = {.hiddenSize = LATENT_WIDTH,
                      .experts = LATENT_EXPERTS,
                      .expertsPerToken = LATENT_ROUTES,
@@ -59,7 +55,8 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
                      .sharedGate = false,
                      .selectionBias = true,
                      .routedScale = 3.16f};
-  const MoeWorkspace moeWorkspace = MoE::plan(latentMoeShape_, rows, {}).workspace();
+  const MoeWorkspace moeWorkspace =
+      MoE::plan(latentMoeShape_, std::min<uint32_t>(rows, SPLASH_PREFILL_TOKEN_BUDGET), {}).workspace();
   for (const MoeScratchField &field : kMoeScratchFields) {
     const uint64_t size = moeWorkspace.*field.bytes;
     if (size) latentMoeScratch_.*field.buffer = bytes(size);
@@ -141,9 +138,27 @@ void HybridText::project(CommandGraph &graph, const Projection &projection, cons
                          const MetalBuffer &out, uint32_t rows, bool floatOutput) const {
   Projection prepared = projection;
   prepared.destination = floatOutput ? FloatOutput::Float32 : FloatOutput::BFloat16;
+  if (!prepared.blocks().segments.empty() && prepared.blocks().segments.front().isFloat()) {
+    const QuantizedSegment &segment = prepared.blocks().segments.front();
+    const FloatTile tile = quantizedLinear_.ggufFloatTile(rows, projection.outputSize, segment.formatId);
+    addGgufFloat(graph, input, segment, out, rows, projection.outputSize, 0, prepared.destination, tile);
+    return;
+  }
+  const LinearPlan plan = quantizedLinear_.plan(prepared, rows);
+  const LinearScratchSize need = plan.scratchSize();
+  const auto ensure = [&](MetalBuffer &buffer, uint64_t size, std::string_view label) {
+    if (size && buffer.sizeBytes() < size)
+      buffer = backend_.allocateBuffer(size, metal::BufferStorage::Shared, label);
+  };
+  ensure(quantInputScratch_, need.input, "Nemo quantized linear table");
+  ensure(quantSumsScratch_, need.sums, "Nemo quantized linear sums");
+  ensure(quantPartialsScratch_, need.partials, "Nemo quantized linear partials");
+  ensure(quantCountersScratch_, need.counters, "Nemo quantized linear counters");
+  ensure(quantRotatedScratch_, need.rotated, "Nemo quantized linear rotated input");
   const LinearScratch scratch{.input = quantInputScratch_, .sums = quantSumsScratch_,
-                              .partials = quantPartialsScratch_, .counters = quantCountersScratch_};
-  quantizedLinear_.addProjection(graph, input, prepared, out, rows, scratch, rows);
+                              .partials = quantPartialsScratch_, .counters = quantCountersScratch_,
+                              .rotated = quantRotatedScratch_};
+  quantizedLinear_.add(graph, {.input = input, .output = out, .scratch = scratch}, prepared, plan);
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
@@ -887,6 +902,28 @@ void HybridText::predictRows(CommandGraph &graph, const PredictionWeights &w, co
 void HybridText::propose(CommandGraph &graph, const DraftHeadMatrix &head, const MetalBuffer &id, uint32_t allowMask,
                          float invTemperature, uint64_t seed, const MetalBuffer &draftLogits) const {
   requireBytes(id, 4, "proposal token");
+  if (head.projection) {
+    const uint32_t groups = (head.outputs + 255u) / 256u;
+    const LinearPlan projectionPlan = quantizedLinear_.plan(*head.projection, 1);
+    MetalBuffer logits = backend_.view(quantizedLogitsScratch_, 0,
+                                       uint64_t{projectionPlan.storageRows()} * head.outputs * sizeof(float));
+    if (draftLogits) requireBytes(draftLogits, uint64_t{head.outputs} * sizeof(float), "quantized draft logits");
+    project(graph, *head.projection, prediction, logits, 1, true);
+    if (draftLogits)
+      graph.add("copy_rows_f32", {logits, draftLogits}, RowCopyParams{1u, head.outputs, 0u, head.outputs, 0u,
+                                                                       0u, head.outputs, 0u},
+                {(head.outputs + 255u) / 256u, 1, 1}, {256, 1, 1});
+    const uint64_t bytes = uint64_t{groups} * sizeof(float);
+    requireBytes(streams, bytes * 2, "quantized proposal argmax scratch");
+    auto values = backend_.view(streams, 0, bytes);
+    auto indices = backend_.view(streams, bytes, bytes);
+    const TextArgmaxParams params{head.inputs, head.outputs, 1u, allowMask, invTemperature,
+                                  static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32),
+                                  static_cast<uint32_t>(static_cast<bool>(draftLogits)), {}};
+    graph.add("text_logits_quantized_argmax", {logits, values, indices}, params, {groups, 1, 1}, {256, 1, 1});
+    graph.add("prediction_argmax_pairs", {values, indices, id}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
+    return;
+  }
   requireBytes(head.codes, uint64_t{head.outputs} * (head.inputs / 2), "draft head codes");
   requireBytes(head.scales, uint64_t{head.outputs} * (head.inputs / 32) * 2, "draft head scales");
   const bool writeLogits = static_cast<bool>(draftLogits);
@@ -916,6 +953,27 @@ void HybridText::proposeBatch(CommandGraph &graph, const DraftHeadMatrix &head, 
   if (!rows || rows > 8) throw std::invalid_argument("invalid proposal batch size");
   requireBytes(idsOut, uint64_t{rows} * 4, "proposal tokens");
   requireBytes(rowParams, uint64_t{rows} * sizeof(TextDraftRowParams), "proposal row params");
+  if (head.projection) {
+    const uint32_t groups = (head.outputs + 255u) / 256u;
+    const LinearPlan projectionPlan = quantizedLinear_.plan(*head.projection, rows);
+    MetalBuffer logits = backend_.view(quantizedLogitsScratch_, 0,
+                                       uint64_t{projectionPlan.storageRows()} * head.outputs * sizeof(float));
+    if (draftLogits) requireBytes(draftLogits, uint64_t{rows} * head.outputs * sizeof(float), "quantized batch draft logits");
+    project(graph, *head.projection, prediction, logits, rows, true);
+    if (draftLogits)
+      graph.add("copy_rows_f32", {logits, draftLogits}, RowCopyParams{rows, head.outputs, 0u, head.outputs, 0u,
+                                                                       0u, head.outputs, 0u},
+                {(rows * head.outputs + 255u) / 256u, 1, 1}, {256, 1, 1});
+    const uint64_t bytes = uint64_t{rows} * groups * sizeof(float);
+    requireBytes(streams, bytes * 2, "quantized batch argmax scratch");
+    auto values = backend_.view(streams, 0, bytes);
+    auto indices = backend_.view(streams, bytes, bytes);
+    const TextLogitsArgmaxParams params{head.outputs, rows, groups};
+    graph.add("text_logits_quantized_argmax_batch", {logits, rowParams, values, indices}, params, {groups, rows, 1},
+              {256, 1, 1});
+    graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
+    return;
+  }
   requireBytes(head.codes, uint64_t{head.outputs} * (head.inputs / 2), "draft head codes");
   requireBytes(head.scales, uint64_t{head.outputs} * (head.inputs / 32) * 2, "draft head scales");
   const bool writeLogits = static_cast<bool>(draftLogits);
@@ -936,6 +994,19 @@ void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, cons
                                const MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
                                std::span<const uint32_t> rowMasks) const {
   if (!rows || rows > 8) throw std::invalid_argument("invalid argmax row count");
+  if (head.projection) {
+    const LinearPlan projectionPlan = quantizedLinear_.plan(*head.projection, rows);
+    MetalBuffer logits = backend_.view(quantizedLogitsScratch_, 0,
+                                       uint64_t{projectionPlan.storageRows()} * head.outputs * sizeof(float));
+    const auto masks = backend_.allocateBuffer(uint64_t{rows} * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                               "quantized head row masks");
+    auto *maskData = static_cast<uint32_t *>(masks.contents());
+    if (!allowMask && rowMasks.size() < rows) throw std::invalid_argument("missing per-row argmax masks");
+    for (uint32_t row = 0; row < rows; ++row) maskData[row] = allowMask ? allowMask : rowMasks[row];
+    project(graph, *head.projection, in, logits, rows, true);
+    logitsArgmax(graph, logits, masks, idsOut, rows, head.outputs);
+    return;
+  }
   if (head.isQ8()) {
     if (head.inputs % 32 != 0) throw std::invalid_argument("Q8 argmax head requires inputs % 32 == 0");
     requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 argmax head codes");
