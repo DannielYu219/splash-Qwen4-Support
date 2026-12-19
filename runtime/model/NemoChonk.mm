@@ -893,18 +893,33 @@ private:
         result.projection = std::make_shared<ops::Projection>(ops::Projection(out, in, ops::BlockWeights{{segment}}));
         return result;
       }
-      MetalBuffer values = storage_->loadBuffer(name + ".mxfp8.values", tensor.bytes,
-                                                 [&file, tensor](std::span<uint8_t> dst, const MetalBuffer &) {
-        readGgufRaw(file, tensor, dst);
+      const GgufPlaneBytes planeBytes = ggufPlaneBytes(kQuantFormats[format], out, in);
+      const uint64_t totalBytes = planeBytes.plane0 + planeBytes.meta;
+      MetalBuffer packed = storage_->loadBuffer(name + ".mxfp8.planes", totalBytes,
+                                                 [&file, tensor, scale = *scale, out, in, planeBytes](
+                                                     std::span<uint8_t> dst, const MetalBuffer &) {
+        std::vector<uint8_t> values(tensor.bytes), exponents(scale.bytes);
+        readGgufRaw(file, tensor, values);
+        readGgufRaw(file, scale, exponents);
+        std::fill(dst.begin(), dst.end(), uint8_t{});
+        const uint32_t groups = in / 32u;
+        auto *plane0 = dst.data();
+        auto *meta = dst.data() + planeBytes.plane0;
+        for (uint32_t r = 0; r < out; ++r) {
+          const uint32_t tile = r / QUANT_TILE_ROWS, row = r % QUANT_TILE_ROWS;
+          for (uint32_t g = 0; g < groups; ++g) {
+            const uint64_t source = uint64_t{r} * in + uint64_t{g} * 32u;
+            const uint64_t p0 = (uint64_t{tile} * groups * QUANT_TILE_ROWS + row) * 32u +
+                                uint64_t{g} * QUANT_TILE_ROWS * 32u;
+            std::memcpy(plane0 + p0, values.data() + source, 32u);
+            const uint64_t pm = (uint64_t{tile} * groups * QUANT_TILE_ROWS + row) + uint64_t{g} * QUANT_TILE_ROWS;
+            meta[pm] = exponents[uint64_t{r} * groups + g];
+          }
+        }
       });
-      MetalBuffer exponents = storage_->loadBuffer(name + ".mxfp8.exponents", scale->bytes,
-                                                    [&file, scale = *scale](std::span<uint8_t> dst,
-                                                                            const MetalBuffer &) {
-        readGgufRaw(file, scale, dst);
-        if (std::any_of(dst.begin(), dst.end(), [](uint8_t e) { return e > 246; }))
-          throw WeightStoreError("non-finite E8M0 scale in " + scale.name);
-      });
-      auto segment = ops::QuantizedSegment::planes(format, out, in, values, {}, exponents);
+      auto segment = ops::QuantizedSegment::planes(
+          format, out, in, backend_->view(packed, 0, planeBytes.plane0), {}, backend_->view(packed, planeBytes.plane0,
+                                                                                             planeBytes.meta));
       TextMatrix result;
       result.outputs = out;
       result.inputs = in;
