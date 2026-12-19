@@ -153,8 +153,14 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
             tokenizer, files = upstream.borrowed_tokenizer(
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
-        repo = _draft(inspected.family, draft)
-        files |= upstream.draft_files(repo, inspected)
+        repo = None
+        if inspected.family.draft_repo is not None:
+            repo = _draft(inspected.family, draft)
+            files |= upstream.draft_files(repo, inspected)
+        elif draft or lora:
+            raise ModelError(
+                "a model with its own predictor takes no external draft or adapter"
+            )
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
@@ -216,6 +222,14 @@ def _from_installation(args):
         or resolved.parent != root / ".resolved"
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
+    family = families.named(record["family"])
+    if (
+        record["target_format"] == "mistral"
+        or (family is not None and family.draft_repo is None)
+    ) and (args.lora or args.draft_model):
+        raise ModelError(
+            "a model with its own predictor takes no external draft or adapter"
+        )
     selected = {
         name: entry
         for name, entry in record["files"].items()
@@ -287,6 +301,8 @@ def _inspect(target, mmproj, language_only, scratch):
                     f"{mmproj} is a GGUF target's vision projector; an MLX "
                     "target keeps its vision tower in its checkpoint"
                 )
+            if upstream.is_mistral(repo):
+                return repo, upstream.mistral_target(repo, scratch, language_only)
             try:
                 inspected = upstream.with_text_fallback(
                     lambda text_only: upstream.mlx_target(repo, text_only, scratch),
@@ -311,6 +327,24 @@ def _inspect(target, mmproj, language_only, scratch):
     else:
         raise ModelError("it does not exist")
     files = {name: directory / name for name in names}
+    # Companion MTP predictors beside a local NemoChonk GGUF (same folder, mtp/,
+    # or parent/ and parent/mtp/ for variant subfolders like UD-Q8_K_XL/).
+    for search_dir, prefix in (
+        (directory, ""),
+        (directory / "mtp", "mtp/"),
+        (directory.parent, ""),
+        (directory.parent / "mtp", "mtp/"),
+    ):
+        if not search_dir.is_dir():
+            continue
+        for entry in sorted(search_dir.iterdir()):
+            if (
+                entry.is_file()
+                and entry.name.endswith(".gguf")
+                and entry.name.lower().startswith("mtp-")
+            ):
+                key = prefix + entry.name
+                files.setdefault(key, entry)
     projector = None
     if mmproj:
         if mmproj.name in files:

@@ -28,6 +28,25 @@ UNUSABLE = {
         "--disable-ane",
         "--recalibrate-ane",
     },
+    "NemoChonk-Nano-95B-A7B": {
+        "--max-cache-disk",
+        "--kv-format",
+        "--activations",
+        "--verify-rows",
+        "--chat-template-file",
+        "--persistent-cache",
+        "--cache-dir",
+        "--max-cache-disk-writes",
+        "--cache-history-spacing",
+        "--sparse-kv-memory",
+        "--state-format",
+        "--cached-states",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--loop-adapter",
+    },
     "Qwen3.8-27B": {
         "--expert-memory",
         "--ple-memory",
@@ -89,6 +108,7 @@ UNUSABLE = {
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
     "LFM3-1.7B": (262144, 262144),
+    "NemoChonk-Nano-95B-A7B": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
@@ -127,7 +147,9 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
             {
-                name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
+                name: "bf16"
+                if name in {"Inkling-2-Mini", "Qwen4-35B-A3B", "NemoChonk-Nano-95B-A7B"}
+                else "auto"
                 for name in UNUSABLE
             },
         )
@@ -138,6 +160,8 @@ class OptionReportTests(unittest.TestCase):
             {
                 name: ["int8", "bf16", "nvfp4"]
                 if name == "Qwen4-35B-A3B"
+                else ["bf16"]
+                if name == "NemoChonk-Nano-95B-A7B"
                 else ["int8", "bf16"]
                 for name in UNUSABLE
             },
