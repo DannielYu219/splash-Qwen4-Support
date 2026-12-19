@@ -43,7 +43,27 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   prediction = matrix(WIDE_WIDTH);
   shortcut = matrix(WIDE_WIDTH);
   update = matrix(WIDE_WIDTH);
-  quantInputScratch_ = bytes(quantizedLinear_.scratchSize({.outputSize = WIDE_WIDTH, .inputSize = WIDE_WIDTH}, rows).input);
+  predictionEmbedding_ = matrix(WIDE_WIDTH);
+  quantizedOutput_ = matrix(GDP_PACKED_WIDTH);
+  const auto quantScratch = quantizedLinear_.scratchSize({.outputSize = 12288, .inputSize = 12288}, rows);
+  quantInputScratch_ = quantScratch.input ? bytes(quantScratch.input) : MetalBuffer{};
+  quantSumsScratch_ = quantScratch.sums ? bytes(quantScratch.sums) : MetalBuffer{};
+  quantPartialsScratch_ = quantScratch.partials ? bytes(quantScratch.partials) : MetalBuffer{};
+  quantCountersScratch_ = quantScratch.counters ? bytes(quantScratch.counters) : MetalBuffer{};
+  latentMoeShape_ = {.hiddenSize = LATENT_WIDTH,
+                     .experts = LATENT_EXPERTS,
+                     .expertsPerToken = LATENT_ROUTES,
+                     .expertIntermediateSize = LATENT_HIDDEN,
+                     .router = MoeRouter::SigmoidNormalized,
+                     .sharedSlices = 0,
+                     .sharedGate = false,
+                     .selectionBias = true,
+                     .routedScale = 3.16f};
+  const MoeWorkspace moeWorkspace = MoE::plan(latentMoeShape_, rows, {}).workspace();
+  for (const MoeScratchField &field : kMoeScratchFields) {
+    const uint64_t size = moeWorkspace.*field.bytes;
+    if (size) latentMoeScratch_.*field.buffer = bytes(size);
+  }
   zeros_ = bytes(GDP_PACKED_WIDTH * 2);
   std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
   // Mixer, shared FFN and expert projections execute in sequence. Routing
@@ -118,9 +138,12 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
 }
 
 void HybridText::project(CommandGraph &graph, const Projection &projection, const MetalBuffer &input,
-                         const MetalBuffer &out, uint32_t rows, LinearScratch scratch, bool floatOutput) const {
-  (void)floatOutput;
-  quantizedLinear_.addProjection(graph, input, projection, out, rows, scratch, rows);
+                         const MetalBuffer &out, uint32_t rows, bool floatOutput) const {
+  Projection prepared = projection;
+  prepared.destination = floatOutput ? FloatOutput::Float32 : FloatOutput::BFloat16;
+  const LinearScratch scratch{.input = quantInputScratch_, .sums = quantSumsScratch_,
+                              .partials = quantPartialsScratch_, .counters = quantCountersScratch_};
+  quantizedLinear_.addProjection(graph, input, prepared, out, rows, scratch, rows);
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
@@ -130,7 +153,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
   if (epilogue != TextEpilogue::None && (floatOutput || rows > 8 || m.inputs % 8 != 0))
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   if (m.projection) {
-    project(graph, *m.projection, x, out, rows, m.scratch, floatOutput);
+    project(graph, *m.projection, x, out, rows, floatOutput);
     return;
   }
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
@@ -330,6 +353,11 @@ void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const Met
   graph.add("wide_embed", {tokens, table, streams}, {WIDE_WIDTH / 256, rows, 1});
 }
 
+void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const EmbeddingWeights &table,
+                       uint32_t rows) const {
+  Embedding::add(graph, tokens, table, streams, rows);
+}
+
 void HybridText::read(CommandGraph &graph, const WideReader &r, const MetalBuffer &out, uint32_t rows) const {
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid reader rows");
   requireBytes(r.read, 6, "read logits");
@@ -405,6 +433,17 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     project(graph, w.down, shortcut, latent_, rows);
   }
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
+  if (w.genericMoe) {
+    MoeBuffers buffers;
+    buffers.input = latent_;
+    buffers.output = expertOut_;
+    buffers.scratch = latentMoeScratch_;
+    buffers.scratch.selectedExperts = routes_;
+    buffers.scratch.routingWeights = scales_;
+    const MoePlan plan = MoE::plan(latentMoeShape_, rows, {});
+    MoE::addGrouping(graph, buffers, *w.genericMoe, plan);
+    return;
+  }
   const uint32_t count = rows * LATENT_ROUTES;
   struct GroupParams {
     uint32_t count;
@@ -424,6 +463,25 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
+  if (w.genericMoe) {
+    MoeBuffers buffers;
+    buffers.input = latent_;
+    buffers.output = expertOut_;
+    buffers.scratch = latentMoeScratch_;
+    buffers.scratch.selectedExperts = routes_;
+    buffers.scratch.routingWeights = scales_;
+    const MoePlan plan = MoE::plan(latentMoeShape_, rows, {});
+    MoE::addExpertOutputs(graph, buffers, *w.genericMoe, plan);
+    graph.add("latent_combine_grouped",
+              {buffers.scratch.expertOutput, scales_, buffers.scratch.routeRows, w.norm, latent_}, {rows, 1, 1});
+    if (rows <= 8 && w.up.inputs % 8 == 0) {
+      project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
+    } else {
+      project(graph, w.up, latent_, routedOut_, rows);
+      graph.add("shared_routed_sum", {update, routedOut_}, {rows * WIDE_WIDTH / 256, 1, 1});
+    }
+    return;
+  }
   // Only gather once the mixer and shared FFN have released packed scratch.
   if (rows >= 128)
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
@@ -758,15 +816,41 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
                          std::span<const AttentionLane> lanes, bool cacheOnly) const {
+  predictRows(graph, w, cache, ids, embedding, hidden, lanes, cacheOnly, false);
+}
+
+void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
+                         const MetalBuffer &ids, const EmbeddingWeights &embedding, const MetalBuffer &hidden,
+                         uint32_t offset, uint32_t rows, bool cacheOnly) const {
+  const AttentionLane single{0u, rows, offset, pages};
+  predict(graph, w, cache, ids, embedding, hidden, {&single, 1}, cacheOnly);
+}
+
+void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
+                         const MetalBuffer &ids, const EmbeddingWeights &embedding, const MetalBuffer &hidden,
+                         std::span<const AttentionLane> lanes, bool cacheOnly) const {
+  uint32_t rows = 0;
+  for (const auto &lane : lanes) rows += lane.rows;
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid prediction range");
+  Embedding::add(graph, ids, embedding, predictionEmbedding_, rows);
+  predictRows(graph, w, cache, ids, predictionEmbedding_, hidden, lanes, cacheOnly, true);
+}
+
+void HybridText::predictRows(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
+                             const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
+                             std::span<const AttentionLane> lanes, bool cacheOnly, bool embedded) const {
   uint32_t rows = 0;
   for (const auto &lane : lanes) rows += lane.rows;
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid prediction range");
   requireBytes(ids, uint64_t{rows} * 4, "prediction tokens");
   requireBytes(hidden, uint64_t{rows} * WIDE_WIDTH * 2, "prediction hidden rows");
-  requireBytes(embedding, uint64_t{262144} * WIDE_WIDTH * 2, "prediction embeddings");
+  requireBytes(embedding, uint64_t{embedded ? rows : 262144} * WIDE_WIDTH * 2, "prediction embeddings");
   for (const auto &weight : {w.normE, w.normH, w.attentionNorm, w.shortcutNorm, w.ffnNorm, w.outputNorm})
     requireBytes(weight, WIDE_WIDTH * 2, "prediction norm");
-  graph.add("prediction_pair", {ids, embedding, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
+  graph.add(embedded ? "prediction_pair_embedded" : "prediction_pair",
+            embedded ? metal::BufferList{embedding, hidden, w.normE, w.normH, expanded_}
+                     : metal::BufferList{ids, embedding, hidden, w.normE, w.normH, expanded_},
+            {2, rows, 1});
   project(graph, w.projection, expanded_, prediction, rows);
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {
     graph.add("prediction_norm", {prediction, std::move(weight), std::move(out)}, {rows, 1, 1});

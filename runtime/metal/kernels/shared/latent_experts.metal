@@ -1946,6 +1946,29 @@ kernel void latent_combine(device const bfloat *values [[buffer(0)]], device con
     out[row * LATENT_WIDTH + i * 256 + tid] = bfloat(result[i] * scale * float(norm[i * 256 + tid]));
 }
 
+kernel void latent_combine_grouped(device const bfloat *values [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                   device const uint *route_rows [[buffer(2)]], device const bfloat *norm [[buffer(3)]],
+                                   device bfloat *out [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  float result[LATENT_WIDTH / 256];
+  float square = 0;
+  for (uint i = 0; i < LATENT_WIDTH / 256; ++i) {
+    float sum = 0;
+    for (uint j = 0; j < LATENT_ROUTES; ++j) {
+      const uint route = row * LATENT_ROUTES + j;
+      const uint grouped = route_rows[route];
+      sum += weights[route] * float(values[ulong(grouped) * LATENT_WIDTH + i * 256 + tid]);
+    }
+    result[i] = float(bfloat(sum));
+    square += result[i] * result[i];
+  }
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / LATENT_WIDTH + 1e-5f);
+  for (uint i = 0; i < LATENT_WIDTH / 256; ++i)
+    out[row * LATENT_WIDTH + i * 256 + tid] = bfloat(result[i] * scale * float(norm[i * 256 + tid]));
+}
+
 // Group routes contiguously by expert with tile descriptors (expert, start, count)
 // and indirect dispatch arguments at tile_descs[0] (expand) and tile_descs[1] (contract).
 // params = {route_count, max_rows_per_tile, expand_grid_x, contract_grid_x}.
@@ -2137,6 +2160,25 @@ kernel void prediction_pair(device const uint *tokens [[buffer(0)]], device cons
                             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[8];
   device const bfloat *x = group.x ? hidden + group.y * WIDE_WIDTH : table + tokens[group.y] * WIDE_WIDTH;
+  device const bfloat *norm = group.x ? norm_h : norm_e;
+  float square = 0;
+  for (uint c = tid; c < WIDE_WIDTH; c += 256) square += float(x[c]) * float(x[c]);
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
+  for (uint c = tid; c < WIDE_WIDTH; c += 256)
+    pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(float(x[c]) * scale * float(norm[c]));
+}
+
+// Prediction pair when the token row has already been gathered from a native
+// quantized embedding table. This keeps stored embedding weights compressed.
+kernel void prediction_pair_embedded(device const bfloat *embedded [[buffer(0)]],
+                                     device const bfloat *hidden [[buffer(1)]],
+                                     device const bfloat *norm_e [[buffer(2)]],
+                                     device const bfloat *norm_h [[buffer(3)]],
+                                     device bfloat *pair [[buffer(4)]],
+                                     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  device const bfloat *x = group.x ? hidden + group.y * WIDE_WIDTH : embedded + group.y * WIDE_WIDTH;
   device const bfloat *norm = group.x ? norm_h : norm_e;
   float square = 0;
   for (uint c = tid; c < WIDE_WIDTH; c += 256) square += float(x[c]) * float(x[c]);

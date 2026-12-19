@@ -9,6 +9,7 @@
 #include "model/WeightImages.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/Pixtral.hpp"
+#include "ops/RowCopy.hpp"
 #include "ops/SparseSelect.hpp"
 
 #import <Foundation/Foundation.h>
@@ -35,6 +36,8 @@ constexpr std::string_view kLayers = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EM
 
 struct Delta final {
   TextMatrix input, output;
+  std::array<TextMatrix, 6> separateInput;
+  bool hasSeparateInput = false;
   ops::DeltaProductWeights weights;
 };
 
@@ -63,6 +66,7 @@ struct Layer final {
 
 struct Weights final {
   MetalBuffer embedding;
+  std::optional<ops::EmbeddingWeights> tokenEmbedding;
   std::vector<Layer> layers;
   ops::WideReader readout;
   TextMatrix output;
@@ -550,7 +554,8 @@ private:
               std::move(w2),
               {},
               nullptr,
-              streamLayer};
+              streamLayer,
+              {}};
     }
     const auto *tg = &require(p + "gate.weight", {LATENT_EXPERTS, WIDE_WIDTH}, "BF16");
     const auto *td = &require(p + "routed_expert_down_proj.weight", {LATENT_WIDTH, WIDE_WIDTH}, "BF16");
@@ -568,7 +573,8 @@ private:
             std::move(w2),
             {gdBuf, LATENT_EXPERTS + LATENT_WIDTH, WIDE_WIDTH},
             nullptr,
-            streamLayer};
+            streamLayer,
+            {}};
   }
 };
 
@@ -822,8 +828,19 @@ public:
     if (hasPredictorOut) *hasPredictorOut = hasPred;
 
     Weights result;
-    result.embedding = tensorBf16(target_, "token_embd.weight", {WIDE_WIDTH, NemoChonk::vocabulary},
-                                  NemoChonk::vocabulary, WIDE_WIDTH, true);
+    const GgufTensor &embedding = target_.require("token_embd.weight");
+    if (!ggufShapeMatches(embedding.dims, {WIDE_WIDTH, NemoChonk::vocabulary}))
+      throw WeightStoreError("unexpected GGUF embedding shape");
+    const uint32_t embeddingFormat = gguf_format_of(embedding.type);
+    if (embeddingFormat == GGUF_FMT_COUNT)
+      throw WeightStoreError("unsupported GGUF embedding type " + ggmlTypeName(embedding.type));
+    countFixed(embedding.bytes);
+    if (storage_ && backend_)
+      result.tokenEmbedding = loadGgufEmbeddingRows(*backend_, *storage_, target_, embedding, "embedding",
+                                                    NemoChonk::vocabulary, WIDE_WIDTH);
+    else
+      result.tokenEmbedding.emplace(NemoChonk::vocabulary, WIDE_WIDTH,
+                                    ops::StoredRows({}, embeddingFormat));
     result.layers.reserve(kGgufBlocks.size());
     for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
@@ -860,24 +877,58 @@ private:
 
   TextMatrix quantizedMatrix(const GgufFile &file, const GgufTensor &tensor, const std::string &name, uint32_t out,
                              uint32_t in) {
-    if (!storage_ || !backend_) throw WeightStoreError("quantized NemoChonk weights require a load backend");
-    WeightFile image = loadGgufQuantizedTensor(*backend_, *storage_, file, tensor, "target/quantized", name, out, in);
-    auto projection = std::make_shared<ops::Projection>(readBlockProjection(image, out, in, name));
-    image.finish();
+    uint32_t format = gguf_format_of(tensor.type);
+    if (tensor.type == ggml::kF8_E4M3) {
+      const GgufTensor *scale = file.find(tensor.name.substr(0, tensor.name.size() - 7) + ".scale");
+      if (!scale || scale->type != 24 || scale->columns() != in / 32u || scale->rows() != out ||
+          tensor.columns() != in || tensor.rows() != out)
+        throw WeightStoreError("invalid E4M3/E8M0 GGUF tensor pair for " + name);
+      format = GGUF_FMT_MXFP8;
+      countFixed(tensor.bytes + scale->bytes);
+      if (!storage_) {
+        TextMatrix result;
+        result.outputs = out;
+        result.inputs = in;
+        const auto segment = ops::QuantizedSegment::planes(format, out, in, {}, {}, {});
+        result.projection = std::make_shared<ops::Projection>(ops::Projection(out, in, ops::BlockWeights{{segment}}));
+        return result;
+      }
+      MetalBuffer values = storage_->loadBuffer(name + ".mxfp8.values", tensor.bytes,
+                                                 [&file, tensor](std::span<uint8_t> dst, const MetalBuffer &) {
+        readGgufRaw(file, tensor, dst);
+      });
+      MetalBuffer exponents = storage_->loadBuffer(name + ".mxfp8.exponents", scale->bytes,
+                                                    [&file, scale = *scale](std::span<uint8_t> dst,
+                                                                            const MetalBuffer &) {
+        readGgufRaw(file, scale, dst);
+        if (std::any_of(dst.begin(), dst.end(), [](uint8_t e) { return e > 246; }))
+          throw WeightStoreError("non-finite E8M0 scale in " + scale.name);
+      });
+      auto segment = ops::QuantizedSegment::planes(format, out, in, values, {}, exponents);
+      TextMatrix result;
+      result.outputs = out;
+      result.inputs = in;
+      result.projection = std::make_shared<ops::Projection>(ops::Projection(out, in, ops::BlockWeights{{segment}}));
+      return result;
+    }
+    if (format >= GGUF_FMT_COUNT || format == GGUF_FMT_COUNT)
+      throw WeightStoreError("unsupported GGUF type " + ggmlTypeName(tensor.type) + " for " + name);
+    countFixed(tensor.bytes);
+    std::shared_ptr<ops::Projection> projection;
+    if (storage_ && backend_) {
+      WeightFile image = loadGgufQuantizedTensor(*backend_, *storage_, file, tensor, "quantized", name, out, in);
+      projection = std::make_shared<ops::Projection>(readBlockProjection(image, out, in, name));
+      image.finish();
+    } else {
+      if (out % QUANT_TILE_ROWS || in % ggufColumnUnit(kQuantFormats[format]))
+        throw WeightStoreError("quantized GGUF shape is not tile aligned for " + name);
+      projection = std::make_shared<ops::Projection>(ops::Projection(
+          out, in, ops::BlockWeights{{ops::QuantizedSegment::planes(format, out, in, {}, {}, {})}}));
+    }
     TextMatrix result;
     result.outputs = out;
     result.inputs = in;
     result.projection = std::move(projection);
-    if (!quantizedLinear_) throw WeightStoreError("quantized NemoChonk weights require a load backend");
-    const auto scratch = quantizedLinear_->scratchSize(result.projection->shape(), 8192);
-    const auto alloc = [&](uint64_t bytes, std::string_view label) {
-      return bytes ? backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, label) : MetalBuffer{};
-    };
-    result.scratch.input = alloc(scratch.input, name + " scratch input");
-    result.scratch.sums = alloc(scratch.sums, name + " scratch sums");
-    result.scratch.partials = alloc(scratch.partials, name + " scratch partials");
-    result.scratch.counters = alloc(scratch.counters, name + " scratch counters");
-    result.scratch.rotated = alloc(scratch.rotated, name + " scratch rotated");
     return result;
   }
 
@@ -1126,8 +1177,8 @@ private:
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
     const GgufTensor &t = file.require(name);
-    if (t.type != ggml::kBF16 && t.type != ggml::kF32 && t.type != ggml::kF16 && t.type != ggml::kQ8_0 &&
-        t.type != ggml::kF8_E4M3) {
+    if (t.type == ggml::kF8_E4M3 ||
+        (t.type != ggml::kBF16 && t.type != ggml::kF32 && t.type != ggml::kF16 && t.type != ggml::kQ8_0)) {
       return quantizedMatrix(file, t, name, out, in);
     }
     requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3, ggml::kF32, ggml::kF16});
@@ -1205,6 +1256,37 @@ private:
 
   Delta delta(const GgufFile &file, const std::string &p) {
     Delta result;
+    const std::array<std::pair<std::string, std::pair<uint32_t, uint32_t>>, 6> specs{{
+        {p + "attn_q.weight", {ops::DeltaProduct::widths[0], WIDE_WIDTH}},
+        {p + "attn_k.weight", {ops::DeltaProduct::widths[1], WIDE_WIDTH}},
+        {p + "attn_v.weight", {ops::DeltaProduct::widths[2], WIDE_WIDTH}},
+        {p + "attn_gate.weight", {GDP_OUTPUT, WIDE_WIDTH}},
+        {p + "ssm_beta.weight", {GDP_HEADS * GDP_STEPS, WIDE_WIDTH}},
+        {p + "ssm_alpha.weight", {GDP_HEADS, WIDE_WIDTH}},
+    }};
+    const bool hasPackedQuant = std::ranges::any_of(specs, [&](const auto &spec) {
+      const GgufTensor &t = file.require(spec.first);
+      return t.type == ggml::kF8_E4M3 ||
+             (gguf_format_of(t.type) != GGUF_FMT_COUNT && t.type != ggml::kBF16 && t.type != ggml::kF32 &&
+              t.type != ggml::kF16 && t.type != ggml::kQ8_0);
+    });
+    if (hasPackedQuant) {
+      result.hasSeparateInput = true;
+      for (size_t i = 0; i < specs.size(); ++i) {
+        const auto &[name, shape] = specs[i];
+        const GgufTensor &t = file.require(name);
+        if (t.columns() != shape.second || t.rows() != shape.first)
+          throw WeightStoreError("unexpected GGUF shape for " + name);
+        if (shape.first % QUANT_TILE_ROWS == 0) {
+          result.separateInput[i] = quantizedMatrix(file, t, name, shape.first, shape.second);
+        } else if (t.type == ggml::kQ8_0) {
+          result.separateInput[i] = packQ8Parts(file, name + ".q8", {{t, nullptr, shape.first, 0u}},
+                                                shape.first, shape.second);
+        } else {
+          throw WeightStoreError("small quantized GDP projection is not tile aligned: " + name);
+        }
+      }
+    } else {
     const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[0]},
                                    {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[1]},
@@ -1234,6 +1316,7 @@ private:
     } else {
       result.input = {packBf16Parts(file, p + "in_proj.weight", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH),
                       GDP_PACKED_WIDTH, WIDE_WIDTH};
+    }
     }
 
     constexpr uint32_t convTotal = ops::DeltaProduct::widths[0] + ops::DeltaProduct::widths[1] + ops::DeltaProduct::widths[2];
@@ -1296,6 +1379,43 @@ private:
   ops::SparseWeights sparse(const GgufFile &file, const std::string &p) {
     constexpr uint32_t query = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
     constexpr uint32_t kvikOut = SPARSE_MQA_WIDTH * 2u + SPARSE_INDEX_WIDTH;
+    const GgufTensor &qSource = file.require(p + "attn_q.weight");
+    const GgufTensor &kSource = file.require(p + "attn_k.weight");
+    const GgufTensor &vSource = file.require(p + "attn_v.weight");
+    const GgufTensor &ikSource = file.require(p + "indexer.attn_k.weight");
+    const auto nativeQuantized = [](uint32_t type) {
+      return gguf_format_of(type) != GGUF_FMT_COUNT && type != ggml::kBF16 && type != ggml::kF32 &&
+             type != ggml::kF16 && type != ggml::kQ8_0 && type != ggml::kF8_E4M3;
+    };
+    if (nativeQuantized(qSource.type) || nativeQuantized(kSource.type) || nativeQuantized(vSource.type) ||
+        nativeQuantized(ikSource.type)) {
+      ops::SparseWeights result;
+      result.q = nativeQuantized(qSource.type) ? quantizedMatrix(file, qSource, p + "attn_q.weight", query, WIDE_WIDTH)
+                                                : trunkMatrix(file, p + "attn_q.weight", query, WIDE_WIDTH);
+      result.k = nativeQuantized(kSource.type)
+                     ? quantizedMatrix(file, kSource, p + "attn_k.weight", SPARSE_MQA_WIDTH, WIDE_WIDTH)
+                     : trunkMatrix(file, p + "attn_k.weight", SPARSE_MQA_WIDTH, WIDE_WIDTH);
+      result.v = nativeQuantized(vSource.type)
+                     ? quantizedMatrix(file, vSource, p + "attn_v.weight", SPARSE_MQA_WIDTH, WIDE_WIDTH)
+                     : trunkMatrix(file, p + "attn_v.weight", SPARSE_MQA_WIDTH, WIDE_WIDTH);
+      result.out = trunkMatrix(file, p + "attn_output.weight", WIDE_WIDTH, query);
+      result.indexQ = trunkMatrix(file, p + "indexer.attn_q_b.weight", SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH,
+                                  WIDE_WIDTH);
+      result.indexK = nativeQuantized(ikSource.type)
+                          ? quantizedMatrix(file, ikSource, p + "indexer.attn_k.weight", SPARSE_INDEX_WIDTH, WIDE_WIDTH)
+                          : trunkMatrix(file, p + "indexer.attn_k.weight", SPARSE_INDEX_WIDTH, WIDE_WIDTH);
+      const auto &heads = requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
+                                        {ggml::kF32, ggml::kBF16});
+      result.heads = {tensorBf16(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
+                                 SPARSE_INDEX_HEADS, WIDE_WIDTH), SPARSE_INDEX_HEADS, WIDE_WIDTH};
+      result.normQ = tensorBf16(file, p + "indexer.q_norm.weight", {WIDE_WIDTH}, 1u, WIDE_WIDTH);
+      result.biasQ = tensorBf16(file, p + "indexer.q_norm.bias", {WIDE_WIDTH}, 1u, WIDE_WIDTH);
+      result.normK = tensorBf16(file, p + "indexer.k_norm.weight", {SPARSE_INDEX_WIDTH}, 1u, SPARSE_INDEX_WIDTH);
+      result.biasK = tensorBf16(file, p + "indexer.k_norm.bias", {SPARSE_INDEX_WIDTH}, 1u, SPARSE_INDEX_WIDTH);
+      (void)heads;
+      (void)kvikOut;
+      return result;
+    }
     const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, query}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
     const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0, ggml::kF8_E4M3});
@@ -1446,16 +1566,64 @@ private:
   ops::LatentWeights latent(const GgufFile &file, const std::string &p) {
     ops::ExpertMatrix w1{}, w2{};
     uint32_t streamLayer = 0;
-    if (streamSources_) {
-      streamLayer = collectStreamedExperts(file, p);
-    } else {
-      w1 = expertsResident(file, p + "ffn_up_exps.weight", LATENT_HIDDEN, LATENT_WIDTH);
-      w2 = expertsResident(file, p + "ffn_down_exps.weight", LATENT_WIDTH, LATENT_HIDDEN);
+    const GgufTensor &expertUp = file.require(p + "ffn_up_exps.weight");
+    const GgufTensor &expertDown = file.require(p + "ffn_down_exps.weight");
+    const bool mxfp4Experts = expertUp.type == ggml::kMXFP4 && expertDown.type == ggml::kMXFP4;
+    if (mxfp4Experts) {
+      if (streamSources_) streamLayer = collectStreamedExperts(file, p);
+      else {
+        w1 = expertsResident(file, p + "ffn_up_exps.weight", LATENT_HIDDEN, LATENT_WIDTH);
+        w2 = expertsResident(file, p + "ffn_down_exps.weight", LATENT_WIDTH, LATENT_HIDDEN);
+      }
     }
     const auto &tg =
         requireTensor(file, p + "ffn_gate_inp.weight", {WIDE_WIDTH, LATENT_EXPERTS}, {ggml::kF32, ggml::kBF16});
     const auto &td =
         requireTensor(file, p + "ffn_latent_down.weight", {WIDE_WIDTH, LATENT_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
+    std::shared_ptr<ops::BlockMoeWeights> moe;
+    if (!mxfp4Experts) {
+    const auto routedProjection = [&](const GgufTensor &tensor, uint32_t out, uint32_t in,
+                                      const std::string &name) -> ops::QuantizedSegment {
+      if (tensor.columns() != in || tensor.rows() != uint64_t{out} * LATENT_EXPERTS)
+        throw WeightStoreError("unexpected routed expert shape for " + name);
+      const uint32_t format = gguf_format_of(tensor.type);
+      if (format == GGUF_FMT_COUNT) throw WeightStoreError("unsupported routed expert type " + ggmlTypeName(tensor.type));
+      countFixed(tensor.bytes);
+      if (storage_ && backend_) {
+        WeightFile image = loadGgufQuantizedTensor(*backend_, *storage_, file, tensor, "quantized-experts", name,
+                                                   static_cast<uint32_t>(tensor.rows()), in);
+        ops::Projection projection = readBlockProjection(image, static_cast<uint32_t>(tensor.rows()), in, name);
+        image.finish();
+        return projection.blocks().segments.front();
+      }
+      return ops::QuantizedSegment::planes(format, static_cast<uint32_t>(tensor.rows()), in, {}, {}, {});
+    };
+    moe = std::make_shared<ops::BlockMoeWeights>();
+    moe->slots = LATENT_EXPERTS;
+    moe->gate.routed = routedProjection(expertUp, LATENT_HIDDEN, LATENT_WIDTH, p + "ffn_up_exps.weight");
+    moe->up.routed = moe->gate.routed;
+    moe->down.routed = routedProjection(expertDown, LATENT_WIDTH, LATENT_HIDDEN, p + "ffn_down_exps.weight");
+    if (storage_ && backend_) {
+      auto slotTable = storage_->loadBuffer(p + "latent.slot_table", uint64_t{LATENT_EXPERTS} * sizeof(uint32_t),
+                                            [](std::span<uint8_t> dst, const MetalBuffer &) {
+        auto *slots = reinterpret_cast<uint32_t *>(dst.data());
+        for (uint32_t i = 0; i < LATENT_EXPERTS; ++i) slots[i] = i;
+      });
+      moe->slotTable = slotTable;
+      auto scales = storage_->loadBuffer(p + "latent.expert_scales", uint64_t{3 * LATENT_EXPERTS} * sizeof(float),
+                                         [](std::span<uint8_t> dst, const MetalBuffer &) {
+        std::fill_n(reinterpret_cast<float *>(dst.data()), 3 * LATENT_EXPERTS, 1.0f);
+      });
+      moe->expertScales = scales;
+      std::vector<MetalBuffer> planes;
+      planes.reserve(MOE_EXPERT_CHUNK_ADDRESSES);
+      for (const ops::BlockExpertProjection *projection : {&moe->gate, &moe->up, &moe->down})
+        planes.insert(planes.end(), {projection->routed.plane0, projection->routed.plane1Slot(),
+                                     projection->routed.meta});
+      moe->chunks = ops::ExpertChunks::of(std::move(planes), LATENT_EXPERTS, LATENT_EXPERTS, LATENT_EXPERTS,
+                                          moe->gate.routed, moe->up.routed, moe->down.routed);
+    }
+    }
     countFixed(uint64_t{LATENT_EXPERTS} * WIDE_WIDTH * 2u);
     countTrunk(td.type, LATENT_WIDTH, WIDE_WIDTH);
 
@@ -1477,7 +1645,7 @@ private:
       downMat = {viewOrEmpty(gdBuf, gBytes, dBytes), LATENT_WIDTH, WIDE_WIDTH};
       gateDownMat = {gdBuf, LATENT_EXPERTS + LATENT_WIDTH, WIDE_WIDTH};
     }
-    return {std::move(gateMat),
+    ops::LatentWeights result{std::move(gateMat),
             std::move(downMat),
             trunkMatrix(file, p + "ffn_latent_up.weight", WIDE_WIDTH, LATENT_WIDTH),
             tensorF32(file, p + "exp_probs_b.bias", {LATENT_EXPERTS}, LATENT_EXPERTS),
@@ -1486,7 +1654,9 @@ private:
             std::move(w2),
             std::move(gateDownMat),
             nullptr,
-            streamLayer};
+            streamLayer,
+            std::move(moe)};
+    return result;
   }
 
   Layer loadBlock(size_t b) {
@@ -1977,8 +2147,12 @@ struct NemoChonk::Impl final {
         draftStepSampled[j] = anySampled;
         auto inIds = backend.view(draftIds, uint64_t{j} * P * 4, uint64_t{activeP} * 4);
         auto outIds = backend.view(draftIds, uint64_t{j + 1} * P * 4, uint64_t{activeP} * 4);
-        text.predict(graph, weights.predictor, history.back(), inIds, weights.embedding,
-                     j ? text.prediction : draftHidden, predLanes, false);
+        if (weights.tokenEmbedding)
+          text.predict(graph, weights.predictor, history.back(), inIds, *weights.tokenEmbedding,
+                       j ? text.prediction : draftHidden, predLanes, false);
+        else
+          text.predict(graph, weights.predictor, history.back(), inIds, weights.embedding,
+                       j ? text.prediction : draftHidden, predLanes, false);
         MetalBuffer dLogits = anySampled
                                   ? backend.view(batchDraftLogits, uint64_t{j} * numLanes * vocabulary * 4,
                                                  uint64_t{activeP} * vocabulary * 4)
@@ -2001,7 +2175,10 @@ struct NemoChonk::Impl final {
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
     // 2. Batched target forward pass across all lanes' rows.
-    text.embed(graph, targetIds, weights.embedding, totalRows);
+    if (weights.tokenEmbedding)
+      text.embed(graph, targetIds, *weights.tokenEmbedding, totalRows);
+    else
+      text.embed(graph, targetIds, weights.embedding, totalRows);
     std::vector<ops::AttentionLane> targetLanes;
     targetLanes.reserve(batch.size());
     for (const auto &item : batch) {
@@ -2039,7 +2216,20 @@ struct NemoChonk::Impl final {
     const bool isPrefillStep = phase == Phase::Prefill;
     auto runMixer = [&](const Mixer &m) {
       if (const auto *d = std::get_if<Delta>(&m.attention)) {
-        text.project(graph, d->input, text.input, text.delta.packed, totalRows);
+        if (d->hasSeparateInput) {
+          constexpr std::array<uint32_t, 6> widths{ops::DeltaProduct::widths[0], ops::DeltaProduct::widths[1],
+                                                   ops::DeltaProduct::widths[2], GDP_OUTPUT,
+                                                   GDP_HEADS * GDP_STEPS, GDP_HEADS};
+          uint64_t offset = 0;
+          for (size_t i = 0; i < widths.size(); ++i) {
+            text.project(graph, d->separateInput[i], text.input, text.quantizedOutput_, totalRows);
+            ops::RowCopy::add(graph, text.quantizedOutput_, {0, widths[i], 0}, text.delta.packed,
+                              {0, GDP_PACKED_WIDTH, static_cast<uint32_t>(offset)}, totalRows, widths[i]);
+            offset += widths[i];
+          }
+        } else {
+          text.project(graph, d->input, text.input, text.delta.packed, totalRows);
+        }
         const bool canBatchDelta =
             batch.size() > 1 &&
             std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
@@ -2265,8 +2455,12 @@ struct NemoChonk::Impl final {
     if (!cacheLanes.empty()) {
       text.packMtpCacheRows(graph, targetIds, batchReadout, prevReadouts, packCacheMeta, mtpCacheTokens, mtpCacheHidden,
                             maxCacheCount, static_cast<uint32_t>(cacheLanes.size()));
-      text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, weights.embedding, mtpCacheHidden,
-                   cacheLanes, true);
+       if (weights.tokenEmbedding)
+         text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, *weights.tokenEmbedding, mtpCacheHidden,
+                      cacheLanes, true);
+       else
+         text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, weights.embedding, mtpCacheHidden,
+                      cacheLanes, true);
     }
 
     auto ticket = backend.submitCommandAsync(graph.command(), std::move(completion));

@@ -57,7 +57,11 @@ inline constexpr std::array kCompiledMoeRoutings{
     // A sigmoid router selecting by score plus a per-expert bias, no shared
     // expert, and SwiGLU softcapped at 4 (gate) and 25 (up).
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
-                       true, 4, 25, "_softcap4_25"},
+                        true, 4, 25, "_softcap4_25"},
+    // NemoChonk's latent router: sigmoid scores with a bias for top-k only and
+    // squared-ReLU expert expansion; supports the 512-expert wide selector.
+    CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                       "_sigmoid_biased_s0", "_s0", true, 0, 0, "_square"},
 };
 
 // A biased selection is the sigmoid router's, of a block without a shared
@@ -558,6 +562,10 @@ struct MoE final {
   // passes write, all but their routing. With `convolution` (a verify step's)
   // the combine runs it on its rows (MoeCombineConvolution).
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                         const BlockMoeWeights &weights, const MoePlan &plan);
+  // Group precomputed selectedExperts/routingWeights into the expert pass
+  // descriptors without running the router projection or selector.
+  static void addGrouping(metal::CommandGraph &graph, const MoeBuffers &buffers,
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);

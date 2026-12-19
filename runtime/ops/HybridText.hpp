@@ -4,7 +4,9 @@
 #include "metal/abi/LatentExperts.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
+#include "ops/Embedding.hpp"
 #include "ops/Linear.hpp"
+#include "ops/MoE.hpp"
 
 #include <functional>
 #include <memory>
@@ -26,7 +28,7 @@ struct TextMatrix final {
   // set, `values` stores int8 codes [outputs, inputs] instead of BF16 weights.
   metal::MetalBuffer scales{};
   std::shared_ptr<const Projection> projection{};
-  LinearScratch scratch{};
+  std::shared_ptr<const LinearScratch> scratch{};
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
 };
 
@@ -66,6 +68,7 @@ struct LatentWeights final {
   TextMatrix gateDown{};
   const LatentExpertStream *stream = nullptr;
   uint32_t streamLayer = 0;
+  std::shared_ptr<BlockMoeWeights> genericMoe;
 };
 
 struct SparseWeights final {
@@ -101,6 +104,8 @@ public:
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
+  void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const EmbeddingWeights &table,
+             uint32_t rows) const;
   void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;
   void readPair(metal::CommandGraph &graph, const WideReader &readerA, const metal::MetalBuffer &outA,
                 const WideReader &readerB, const metal::MetalBuffer &outB, uint32_t rows) const;
@@ -115,8 +120,7 @@ public:
                TextEpilogue epilogue = TextEpilogue::None) const;
   // Run one native GGUF projection without converting its weight planes.
   void project(metal::CommandGraph &graph, const Projection &projection, const metal::MetalBuffer &input,
-               const metal::MetalBuffer &out, uint32_t rows, LinearScratch scratch = {},
-               bool floatOutput = false) const;
+               const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false) const;
   void projectSplitF32Bf16(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                            const metal::MetalBuffer &outF32, const metal::MetalBuffer &outBf16, uint32_t out0,
                            uint32_t out1, uint32_t rows) const;
@@ -142,6 +146,12 @@ public:
                uint32_t offset, uint32_t rows, bool cacheOnly) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
+               std::span<const AttentionLane> lanes, bool cacheOnly) const;
+  void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
+               const metal::MetalBuffer &ids, const EmbeddingWeights &embedding, const metal::MetalBuffer &hidden,
+               uint32_t offset, uint32_t rows, bool cacheOnly) const;
+  void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
+               const metal::MetalBuffer &ids, const EmbeddingWeights &embedding, const metal::MetalBuffer &hidden,
                std::span<const AttentionLane> lanes, bool cacheOnly) const;
   void propose(metal::CommandGraph &graph, const DraftHeadMatrix &head, const metal::MetalBuffer &id,
                uint32_t allowMask = TEXT_ALLOW_ALL, float invTemperature = 0.0f, uint64_t seed = 0,
@@ -171,7 +181,10 @@ public:
   metal::MetalBuffer prediction;
 
   metal::MetalBuffer streams, input, shortcut, update, pages;
+  metal::MetalBuffer quantizedOutput_;
   metal::MetalBuffer quantInputScratch_, quantSumsScratch_, quantPartialsScratch_, quantCountersScratch_;
+  MoeScratch latentMoeScratch_;
+  MoeShape latentMoeShape_{};
   DeltaProductBuffers delta;
 
 private:
@@ -183,6 +196,11 @@ private:
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
+  metal::MetalBuffer predictionEmbedding_;
+  void predictRows(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
+                   const metal::MetalBuffer &ids, const metal::MetalBuffer &embeddingRows,
+                   const metal::MetalBuffer &hidden, std::span<const AttentionLane> lanes,
+                   bool cacheOnly, bool embedded) const;
 };
 
 } // namespace splash::ops

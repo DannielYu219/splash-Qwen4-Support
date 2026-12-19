@@ -91,7 +91,11 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
 }
 
 MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, const MoeConfig &config, bool narrow) {
-  if (!shape.valid())
+  if (!shape.valid() && !(shape.hiddenSize && shape.hiddenSize % 256 == 0 && shape.experts &&
+                         shape.expertsPerToken && shape.expertsPerToken <= shape.experts &&
+                         shape.expertIntermediateSize && shape.expertIntermediateSize % 64 == 0 &&
+                         shape.sharedSlices == 0 && !shape.sharedGate && shape.selectionBias &&
+                         shape.router == MoeRouter::SigmoidNormalized && shape.routedScale > 0.0f))
     throw std::invalid_argument("invalid MoE workspace shape");
   const uint64_t routes = uint64_t{rows} * shape.routesPerToken();
   const uint32_t tiles = moeMaximumTiles(rows, shape, tileRows);
@@ -471,12 +475,24 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().ggufRouterTile);
-  // The expert passes launch the live tiles alone, on grids the grouping
-  // writes with the tile count: a one-lane 35B decode step fills a median of
-  // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
-  // once, still cost up to 4.8% of a decode cycle (40-core M3 Max). A
-  // streamed grouping puts the tiles of experts the slot table marks absent
-  // last (MoeTileCount) and copies the table into expertSlots.
+  addGrouping(graph, buffers, weights, plan);
+}
+
+void MoE::addGrouping(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                      const BlockMoeWeights &weights, const MoePlan &plan) {
+  const MoeShape shape = plan.shape();
+  const MoeScratch &scratch = buffers.scratch;
+  const MoeGroupParams group = groupParams(plan, weights, buffers);
+  const uint32_t lanes = group.lanes;
+  if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
+  if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  requireBytes(buffers.scratch.selectedExperts,
+               uint64_t{plan.rows()} * shape.routesPerToken() * sizeof(uint32_t), "MoE selected experts");
+  requireBytes(buffers.scratch.routingWeights,
+               uint64_t{plan.rows()} * shape.routesPerToken() * sizeof(float), "MoE routing weights");
+  requireBytes(weights.slotTable, uint64_t{shape.experts} * sizeof(uint32_t), "MoE slot table");
+  // The expert passes launch only live tiles on grids the grouping writes.
+  // Streamed grouping also copies the block slot table for expert passes.
   std::vector<metal::MetalBuffer> grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,
                                            scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
                                            scratch.expertSlots};

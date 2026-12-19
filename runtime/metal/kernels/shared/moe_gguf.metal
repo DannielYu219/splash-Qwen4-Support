@@ -102,6 +102,18 @@ template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel
 struct MoeSiluGate {
   static float value(float up, float gate) { return up * splash_silu(gate); }
 };
+struct MoeSquareUp {
+  static float value(float up, float) {
+    const float v = 16.0f * tanh(max(0.0f, up) / 16.0f);
+    return v * v;
+  }
+};
+struct MoeSquareGate {
+  static float value(float, float gate) {
+    const float value = 16.0f * tanh(max(0.0f, gate) / 16.0f);
+    return value * value;
+  }
+};
 // The input rows of a column tile's live rows: its grouped rows, or a narrow step's rows in place
 // (moe_expert_gguf_gate_up).
 struct MoeColumnRows {
@@ -318,6 +330,8 @@ template [[host_name("moe_expert_gguf_m64_gate_up_mixed")]] kernel MoeExpertGguf
 // A compiled routing's softcapped activation (ops::kCompiledMoeRoutings), without a shared expert.
 template [[host_name("moe_expert_gguf_m8_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
+template [[host_name("moe_expert_gguf_m8_gate_up_s0_square")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 0, MoeSquareGate, 1>;
 template [[host_name("moe_expert_gguf_m32_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
 template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
