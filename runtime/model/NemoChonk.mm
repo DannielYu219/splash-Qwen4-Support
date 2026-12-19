@@ -4,6 +4,8 @@
 #include "model/GgufTarget.hpp"
 #include "model/GgufSingleTensor.hpp"
 #include "model/LatentExpertStore.hpp"
+#include "model/ModelPools.hpp"
+#include "model/SsdReaders.hpp"
 #include "model/Model.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
@@ -770,9 +772,10 @@ void checkPixtralGgufMetadata(const GgufFile &file) {
 class GgufLoader final {
 public:
   GgufLoader(const GgufFile &target, const GgufFile *mtp, WeightImages *storage, MetalBackend *backend = nullptr,
-             bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr)
+             bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr,
+             std::vector<gguf::StreamedExperts> *genericBlocks = nullptr)
       : target_(target), mtp_(mtp), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
-        streamSources_(streamSources), quantizedLinear_(backend ? std::make_unique<ops::Linear>(
+        streamSources_(streamSources), genericBlocks_(genericBlocks), quantizedLinear_(backend ? std::make_unique<ops::Linear>(
                                                                   backend->capabilities(), ops::Int8Activations::Off,
                                                                   ops::StepKind::Prefill)
                                                                 : nullptr) {}
@@ -871,6 +874,7 @@ private:
   MetalBackend *backend_;
   bool quantizeTrunk_;
   std::vector<std::vector<LatentExpertSource>> *streamSources_;
+  std::vector<gguf::StreamedExperts> *genericBlocks_;
   std::unique_ptr<ops::Linear> quantizedLinear_;
   uint64_t originalBytes_ = 0;
   uint64_t autoBytes_ = 0;
@@ -1066,6 +1070,53 @@ private:
     uint32_t rows = 0;
     uint32_t gdpPermuteDim = 0;
   };
+
+  std::optional<TextMatrix> fusedQuantizedParts(const GgufFile &file, const std::string &name,
+                                                 const std::vector<MatrixPart> &parts, uint32_t columns) {
+    if (parts.empty()) return std::nullopt;
+    const uint32_t format = gguf_format_of(parts.front().tensor.type);
+    if (format == GGUF_FMT_COUNT || parts.front().tensor.type == ggml::kF8_E4M3) return std::nullopt;
+
+    uint64_t rows = 0;
+    std::vector<gguf::TensorRows> sources;
+    sources.reserve(parts.size());
+    for (const MatrixPart &part : parts) {
+      const GgufTensor &tensor = part.tensor;
+      if (tensor.type != parts.front().tensor.type || tensor.columns() != columns || tensor.rows() != part.rows ||
+          !tensor.rows() || tensor.bytes % tensor.rows())
+        return std::nullopt;
+      const uint64_t rowBytes = tensor.bytes / tensor.rows();
+      if (rowBytes != quant_stored_row_bytes(format, columns)) return std::nullopt;
+      rows += part.rows;
+      sources.push_back({tensor.name, tensor.type, tensor.offset, tensor.rows(), rowBytes, {},
+                         &file.source(tensor.file)});
+    }
+    const uint64_t paddedRows = gguf::tiledRows(rows);
+    if (paddedRows > UINT32_MAX) throw WeightStoreError("fused GDP projection is too large: " + name);
+    for (const MatrixPart &part : parts) countFixed(part.tensor.bytes);
+
+    TextMatrix result;
+    result.outputs = static_cast<uint32_t>(paddedRows);
+    result.inputs = columns;
+    if (!storage_ || !backend_) {
+      const auto segment = ops::QuantizedSegment::planes(format, result.outputs, columns, {}, {}, {});
+      result.projection = std::make_shared<ops::Projection>(
+          ops::Projection(result.outputs, columns, ops::BlockWeights{{segment}}));
+      return result;
+    }
+
+    gguf::ImageBuilder builder(name + ".bin", 0, 0);
+    gguf::Repack repack = builder.planes(format, paddedRows, columns, name);
+    repack.sources = std::move(sources);
+    builder.repack(std::move(repack));
+    auto plan = std::make_shared<gguf::Image>(builder.finish());
+    WeightFile image = loadImage(*backend_, *storage_, "target/", std::move(plan), [&file, parts] {
+      for (const MatrixPart &part : parts) file.source(part.tensor.file).checkUnchanged();
+    });
+    result.projection = std::make_shared<ops::Projection>(readBlockProjection(image, result.outputs, columns, name));
+    image.finish();
+    return result;
+  }
 
   const GgufTensor *fp8Scale(const GgufFile &file, const GgufTensor &tensor, uint32_t rows, uint32_t in) const {
     if (tensor.type != ggml::kF8_E4M3) return nullptr;
@@ -1317,19 +1368,29 @@ private:
               t.type != ggml::kF16 && t.type != ggml::kQ8_0);
     });
     if (hasPackedQuant) {
-      result.hasSeparateInput = true;
-      for (size_t i = 0; i < specs.size(); ++i) {
-        const auto &[name, shape] = specs[i];
+      std::vector<MatrixPart> parts;
+      parts.reserve(specs.size());
+      for (const auto &[name, shape] : specs) {
         const GgufTensor &t = file.require(name);
         if (t.columns() != shape.second || t.rows() != shape.first)
           throw WeightStoreError("unexpected GGUF shape for " + name);
-        if (shape.first % QUANT_TILE_ROWS == 0) {
-          result.separateInput[i] = quantizedMatrix(file, t, name, shape.first, shape.second);
-        } else if (t.type == ggml::kQ8_0) {
-          result.separateInput[i] = packQ8Parts(file, name + ".q8", {{t, nullptr, shape.first, 0u}},
-                                                shape.first, shape.second);
-        } else {
-          throw WeightStoreError("small quantized GDP projection is not tile aligned: " + name);
+        parts.push_back({t, nullptr, shape.first, 0u});
+      }
+      if (const auto fused = fusedQuantizedParts(file, p + "in_proj.quantized", parts, WIDE_WIDTH)) {
+        result.input = *fused;
+      } else {
+        result.hasSeparateInput = true;
+        for (size_t i = 0; i < specs.size(); ++i) {
+          const auto &[name, shape] = specs[i];
+          const GgufTensor &t = parts[i].tensor;
+          if (shape.first % QUANT_TILE_ROWS == 0) {
+            result.separateInput[i] = quantizedMatrix(file, t, name, shape.first, shape.second);
+          } else if (t.type == ggml::kQ8_0) {
+            result.separateInput[i] = packQ8Parts(file, name + ".q8", {{t, nullptr, shape.first, 0u}},
+                                                  shape.first, shape.second);
+          } else {
+            throw WeightStoreError("small quantized GDP projection is not tile aligned: " + name);
+          }
         }
       }
     } else {
@@ -1631,13 +1692,39 @@ private:
         requireTensor(file, p + "ffn_latent_down.weight", {WIDE_WIDTH, LATENT_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
     std::shared_ptr<ops::BlockMoeWeights> moe;
     if (!mxfp4Experts) {
+    const auto routedRepack = [&](const GgufTensor &tensor, uint32_t out, uint32_t in,
+                                  const std::string &name) -> std::optional<gguf::Repack> {
+      const uint32_t format = gguf_format_of(tensor.type);
+      if (format == GGUF_FMT_COUNT || tensor.columns() != in || tensor.rows() != uint64_t{out} * LATENT_EXPERTS)
+        throw WeightStoreError("unexpected routed expert shape or type for " + name);
+      if (!genericBlocks_) return std::nullopt;
+      const uint64_t rowBytes = tensor.bytes / tensor.rows();
+      gguf::ImageBuilder builder(name + ".stream", 0, 0, true);
+      gguf::Repack repack = builder.expertPlanes(format, tensor.rows(), in, name);
+      repack.sources.push_back({tensor.name, tensor.type, tensor.offset, tensor.rows(), rowBytes, {},
+                                &file.source(tensor.file)});
+      builder.expertRepack(std::move(repack));
+      return builder.finish().experts->projections.front();
+    };
+    const auto upRepack = routedRepack(expertUp, LATENT_HIDDEN, LATENT_WIDTH, p + ".ffn_up_exps.weight");
+    const auto downRepack = routedRepack(expertDown, LATENT_WIDTH, LATENT_HIDDEN, p + ".ffn_down_exps.weight");
+    uint32_t genericBlock = 0;
+    if (genericBlocks_) {
+      gguf::StreamedExperts streamed{};
+      streamed.projections[0] = *upRepack;
+      streamed.projections[1] = *upRepack;
+      streamed.projections[2] = *downRepack;
+      genericBlock = static_cast<uint32_t>(genericBlocks_->size());
+      genericBlocks_->push_back(std::move(streamed));
+    }
     const auto routedProjection = [&](const GgufTensor &tensor, uint32_t out, uint32_t in,
                                       const std::string &name) -> ops::QuantizedSegment {
       if (tensor.columns() != in || tensor.rows() != uint64_t{out} * LATENT_EXPERTS)
         throw WeightStoreError("unexpected routed expert shape for " + name);
       const uint32_t format = gguf_format_of(tensor.type);
       if (format == GGUF_FMT_COUNT) throw WeightStoreError("unsupported routed expert type " + ggmlTypeName(tensor.type));
-      countFixed(tensor.bytes);
+      if (!genericBlocks_) countFixed(tensor.bytes);
+      if (genericBlocks_) return ops::QuantizedSegment::planes(format, static_cast<uint32_t>(tensor.rows()), in, {}, {}, {});
       if (storage_ && backend_) {
         WeightFile image = loadGgufQuantizedTensor(*backend_, *storage_, file, tensor, "quantized-experts", name,
                                                    static_cast<uint32_t>(tensor.rows()), in);
@@ -1649,10 +1736,33 @@ private:
     };
     moe = std::make_shared<ops::BlockMoeWeights>();
     moe->slots = LATENT_EXPERTS;
+    moe->streamBlock = genericBlock;
+    if (storage_ && backend_) {
+      const uint32_t routerRows = LATENT_EXPERTS;
+      const uint64_t routerBytes = tg.bytes;
+      gguf::ImageBuilder builder(p + ".router.bin", 0, 0);
+      builder.descriptor(tg.type, routerRows, WIDE_WIDTH, {}, {routerBytes, 0, 0}, p + ".router");
+      builder.copy({tg.name, tg.type, tg.offset, routerRows, routerBytes / routerRows, {}, &file.source(tg.file)});
+      auto plan = std::make_shared<gguf::Image>(builder.finish());
+      WeightFile image = loadImage(*backend_, *storage_, "target/", std::move(plan), [&file, tg] {
+        file.source(tg.file).checkUnchanged();
+      });
+      moe->router = readFloatSegment(image, p + ".router");
+      image.finish();
+    } else {
+      moe->router = ops::QuantizedSegment::rows(ops::QuantizedSegment::kFloat32, LATENT_EXPERTS, WIDE_WIDTH, {});
+    }
     moe->gate.routed = routedProjection(expertUp, LATENT_HIDDEN, LATENT_WIDTH, p + "ffn_up_exps.weight");
     moe->up.routed = moe->gate.routed;
     moe->down.routed = routedProjection(expertDown, LATENT_WIDTH, LATENT_HIDDEN, p + "ffn_down_exps.weight");
+    moe->selectionBias = tensorF32(file, p + "exp_probs_b.bias", {LATENT_EXPERTS}, LATENT_EXPERTS);
     if (storage_ && backend_) {
+      moe->expertScales = storage_->loadBuffer(p + ".latent.expert_scales", uint64_t{3 * LATENT_EXPERTS} * sizeof(float),
+                                               [](std::span<uint8_t> dst, const MetalBuffer &) {
+        std::fill_n(reinterpret_cast<float *>(dst.data()), 3 * LATENT_EXPERTS, 1.0f);
+      });
+    }
+    if (storage_ && backend_ && !genericBlocks_) {
       auto slotTable = storage_->loadBuffer(p + "latent.slot_table", uint64_t{LATENT_EXPERTS} * sizeof(uint32_t),
                                             [](std::span<uint8_t> dst, const MetalBuffer &) {
         auto *slots = reinterpret_cast<uint32_t *>(dst.data());
@@ -1738,14 +1848,16 @@ private:
 // Coordinates idle release/restore across trunk WeightImages and streamed experts.
 class NemoWeightMemory final : public WeightMemory {
 public:
-  NemoWeightMemory(WeightImages &storage, std::shared_ptr<LatentExpertStore> store) noexcept
-      : storage_(storage), store_(std::move(store)) {}
+  NemoWeightMemory(WeightImages &storage, std::shared_ptr<LatentExpertStore> store,
+                   std::shared_ptr<ExpertStore> genericStore) noexcept
+      : storage_(storage), store_(std::move(store)), genericStore_(std::move(genericStore)) {}
 
   [[nodiscard]] bool released() const noexcept override {
-    return storage_.released() || (store_ && store_->released());
+    return storage_.released() || (store_ && store_->released()) || (genericStore_ && genericStore_->released());
   }
   void release() override {
     if (store_) store_->release();
+    if (genericStore_) genericStore_->release();
     storage_.release();
   }
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override {
@@ -1753,6 +1865,7 @@ public:
       if (!storage_.restore(admit)) return false;
     }
     if (store_ && store_->released()) return store_->restore(admit);
+    if (genericStore_ && genericStore_->released()) return genericStore_->restore(admit);
     return true;
   }
   [[nodiscard]] bool writing() const noexcept override { return storage_.writing(); }
@@ -1763,6 +1876,7 @@ public:
 private:
   WeightImages &storage_;
   std::shared_ptr<LatentExpertStore> store_;
+  std::shared_ptr<ExpertStore> genericStore_;
 };
 
 } // namespace
@@ -1824,6 +1938,29 @@ void NemoChonk::inspectVisionGguf(const std::filesystem::path &visionDirectory, 
 
 uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertStore::minimumBytes(expertLayers); }
 
+uint64_t NemoChonk::minimumExpertMemoryBytes(const std::filesystem::path &directory) {
+  std::error_code error;
+  if (std::filesystem::is_regular_file(directory / "params.json", error)) return minimumExpertMemoryBytes();
+  const OpenGguf target(findTargetGgufs(directory), SourceContents::Headers);
+  const auto mtpPath = directory.parent_path() / "predictor/mtp.gguf";
+  std::unique_ptr<OpenGguf> mtp;
+  if (std::filesystem::is_regular_file(mtpPath, error))
+    mtp = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{mtpPath}, SourceContents::Headers);
+  std::vector<std::vector<LatentExpertSource>> latentSources;
+  std::vector<gguf::StreamedExperts> genericBlocks;
+  GgufLoader loader(target.file(), mtp ? &mtp->file() : nullptr, nullptr, nullptr, false, &latentSources,
+                    &genericBlocks);
+  static_cast<void>(loader.load());
+  uint64_t bytes = 0;
+  if (!latentSources.empty()) bytes += LatentExpertStore::minimumBytes(static_cast<uint32_t>(latentSources.size()));
+  if (!genericBlocks.empty()) {
+    ops::MoeShape shape{LATENT_WIDTH, LATENT_EXPERTS, LATENT_ROUTES, LATENT_HIDDEN,
+                        ops::MoeRouter::SigmoidNormalized, 0, false, false, true, 3.16f, 0, 0, false};
+    bytes += ExpertStore::minimumBytes(StreamedBlocks{std::move(genericBlocks), {}, {}}, shape);
+  }
+  return bytes;
+}
+
 uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
 
 uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk) {
@@ -1852,6 +1989,8 @@ struct NemoChonk::Impl final {
   std::shared_ptr<OpenGguf> ggufVision;
   WeightImages storage;
   std::shared_ptr<LatentExpertStore> expertStore;
+  std::shared_ptr<ExpertStore> genericExpertStore;
+  std::unique_ptr<ExpertStorePool> genericExpertPool;
   std::unique_ptr<LatentExpertStorePool> expertPool;
   std::vector<ElasticPool *> elasticPools;
   std::unique_ptr<NemoWeightMemory> weightMem;
@@ -1911,7 +2050,7 @@ struct NemoChonk::Impl final {
         weights = Loader(*source, &storage, &backend, quantizeTrunk, &streamSources).load();
         uint32_t targetMoELayers = 0;
         for (const auto &l : weights.layers)
-          if (l.ffn && l.ffn->shortcut) ++targetMoELayers;
+          if (l.ffn && l.ffn->shortcut && !l.ffn->shortcut->weights.genericMoe) ++targetMoELayers;
         LatentExpertStoreOptions opts;
         opts.memoryBytes = expertStreaming.memoryBytes;
         opts.floorBytes = expertStreaming.floorBytes;
@@ -1919,8 +2058,9 @@ struct NemoChonk::Impl final {
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
         for (auto &l : weights.layers)
-          if (l.ffn && l.ffn->shortcut) l.ffn->shortcut->weights.stream = expertStore.get();
-        weights.predictor.routed.stream = expertStore.get();
+          if (l.ffn && l.ffn->shortcut && !l.ffn->shortcut->weights.genericMoe)
+            l.ffn->shortcut->weights.stream = expertStore.get();
+        if (!weights.predictor.routed.genericMoe) weights.predictor.routed.stream = expertStore.get();
         expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
         elasticPools.push_back(expertPool.get());
       } else {
@@ -1942,36 +2082,85 @@ struct NemoChonk::Impl final {
       }
       if (expertStreaming.memoryBytes > 0) {
         std::vector<std::vector<LatentExpertSource>> streamSources;
+        std::vector<gguf::StreamedExperts> genericBlocks;
+        auto expertReaders = std::make_shared<SsdReaders>(kSsdReaders);
+        uint64_t latentExpertMemory = expertStreaming.memoryBytes;
         streamSources.reserve(expertLayers);
-        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources)
+        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources,
+                             &genericBlocks)
                       .load(&hasPredictor);
+        if (!genericBlocks.empty()) {
+          struct GgufOwner final {
+            std::shared_ptr<OpenGguf> target;
+            std::shared_ptr<OpenGguf> mtp;
+          };
+          auto owner = std::make_shared<GgufOwner>(GgufOwner{ggufTarget, ggufMtp});
+          StreamedBlocks streamed{std::move(genericBlocks), owner,
+                                  {[owner] {
+                                     owner->target->checkUnchanged();
+                                     if (owner->mtp) owner->mtp->checkUnchanged();
+                                   }}};
+          ExpertStoreOptions opts;
+          opts.memoryBytes = expertStreaming.memoryBytes;
+          opts.floorBytes = streamSources.empty() ? expertStreaming.floorBytes : 0;
+          opts.readers = expertReaders;
+          ops::MoeShape shape{LATENT_WIDTH, LATENT_EXPERTS, LATENT_ROUTES, LATENT_HIDDEN,
+                              ops::MoeRouter::SigmoidNormalized, 0, false, false, true, 3.16f, 0, 0, false};
+          if (!streamSources.empty()) {
+            const uint64_t genericMinimum = ExpertStore::minimumBytes(streamed, shape);
+            const uint64_t latentMinimum = LatentExpertStore::minimumBytes(static_cast<uint32_t>(streamSources.size()));
+            const uint64_t combinedMinimum = genericMinimum + latentMinimum;
+            if (expertStreaming.memoryBytes < combinedMinimum)
+              throw std::invalid_argument("expert memory does not hold both native plane and latent expert floors");
+            const uint64_t extra = expertStreaming.memoryBytes - combinedMinimum;
+            const uint64_t genericExtra = extra * genericMinimum / combinedMinimum;
+            const uint64_t genericMemory = genericMinimum + genericExtra;
+            opts.memoryBytes = genericMemory;
+            latentExpertMemory = expertStreaming.memoryBytes - genericMemory;
+          }
+          genericExpertStore = std::make_shared<ExpertStore>(backend, std::move(streamed), shape, std::move(opts));
+          uint32_t block = 0;
+          for (auto &l : weights.layers)
+            if (l.ffn && l.ffn->shortcut && l.ffn->shortcut->weights.genericMoe)
+              genericExpertStore->bind(block++, *l.ffn->shortcut->weights.genericMoe);
+          if (hasPredictor && weights.predictor.routed.genericMoe)
+            genericExpertStore->bind(block++, *weights.predictor.routed.genericMoe);
+          genericExpertPool = std::make_unique<ExpertStorePool>(*genericExpertStore);
+          elasticPools.push_back(genericExpertPool.get());
+        }
         uint32_t targetMoELayers = 0;
         for (const auto &l : weights.layers)
-          if (l.ffn && l.ffn->shortcut) ++targetMoELayers;
+          if (l.ffn && l.ffn->shortcut && !l.ffn->shortcut->weights.genericMoe) ++targetMoELayers;
         struct GgufOwner final {
           std::shared_ptr<OpenGguf> target;
           std::shared_ptr<OpenGguf> mtp;
         };
         auto owner = std::make_shared<GgufOwner>(GgufOwner{ggufTarget, ggufMtp});
         LatentExpertStoreOptions opts;
-        opts.memoryBytes = expertStreaming.memoryBytes;
-        opts.floorBytes = expertStreaming.floorBytes;
+        opts.memoryBytes = latentExpertMemory;
+        opts.floorBytes = genericExpertStore ? 0 : expertStreaming.floorBytes;
         opts.prefillLayers = targetMoELayers;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
           if (owner->mtp) owner->mtp->checkUnchanged();
         };
-        expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), owner, std::move(opts));
-        for (auto &l : weights.layers)
-          if (l.ffn && l.ffn->shortcut) l.ffn->shortcut->weights.stream = expertStore.get();
-        if (hasPredictor) weights.predictor.routed.stream = expertStore.get();
-        expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
-        elasticPools.push_back(expertPool.get());
+        opts.readers = expertReaders;
+        if (!streamSources.empty()) {
+          expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), owner,
+                                                            std::move(opts));
+          for (auto &l : weights.layers)
+            if (l.ffn && l.ffn->shortcut && !l.ffn->shortcut->weights.genericMoe)
+              l.ffn->shortcut->weights.stream = expertStore.get();
+          if (hasPredictor && !weights.predictor.routed.genericMoe)
+            weights.predictor.routed.stream = expertStore.get();
+          expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
+          elasticPools.push_back(expertPool.get());
+        }
       } else {
         weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk).load(&hasPredictor);
       }
     }
-    weightMem = std::make_unique<NemoWeightMemory>(storage, expertStore);
+    weightMem = std::make_unique<NemoWeightMemory>(storage, expertStore, genericExpertStore);
     const uint32_t paddedRows = ops::DenseLinear::paddedRows(rows);
     prevReadouts = shared(backend, uint64_t{numLanes} * rowBytes, "previous target readouts");
     batchReadout = shared(backend, uint64_t{paddedRows} * rowBytes, "batch target readouts");
@@ -2316,23 +2505,29 @@ struct NemoChonk::Impl final {
           inputReady = true;
         }
       }
-      if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
+      if (layer.ffn && layer.ffn->shortcut &&
+          (layer.ffn->shortcut->weights.stream ||
+           (layer.ffn->shortcut->weights.genericMoe && layer.ffn->shortcut->weights.genericMoe->stream))) {
         const auto &ffn = *layer.ffn;
         const auto &rw = ffn.shortcut->weights;
         // Shortcut MoE reads the pre-mixer residual, so routing runs first and
         // SSD expert loads overlap with this layer's mixer and shared FFN.
         text.routedPrepare(graph, rw, totalRows);
-        rw.stream->addLoad(graph, rw.streamLayer, totalRows, isPrefillStep, text.routesBuffer(), text.tileDescsBuffer(),
-                           [&] {
-                             if (layer.mixer) {
+        const auto beside = [&] {
+                              if (layer.mixer) {
                                const auto &m = *layer.mixer;
                                if (!inputReady) emitRead(m.reader, text.input);
                                inputReady = false;
                                runMixer(m);
                              }
-                             if (!inputReady) emitRead(ffn.reader, text.input);
-                             text.dense(graph, ffn.up, ffn.down, totalRows);
-                           });
+                              if (!inputReady) emitRead(ffn.reader, text.input);
+                              text.dense(graph, ffn.up, ffn.down, totalRows);
+                            };
+        if (rw.stream)
+          rw.stream->addLoad(graph, rw.streamLayer, totalRows, isPrefillStep, text.routesBuffer(), text.tileDescsBuffer(),
+                             beside);
+        else
+          text.routedLoad(graph, rw, totalRows, beside);
         text.routedExecute(graph, rw, totalRows);
         pendingWriter = &ffn.writer;
         continue;

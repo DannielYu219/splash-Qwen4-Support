@@ -135,6 +135,8 @@ public:
                      uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
   void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routedLoad(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows,
+                  const std::function<void()> &beside = {}) const;
   void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }

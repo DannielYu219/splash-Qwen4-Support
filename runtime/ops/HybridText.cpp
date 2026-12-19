@@ -476,6 +476,21 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   }
 }
 
+void HybridText::routedLoad(CommandGraph &graph, const LatentWeights &w, uint32_t rows,
+                            const std::function<void()> &beside) const {
+  if (!w.genericMoe || !w.genericMoe->stream)
+    throw std::invalid_argument("generic routed expert load has no expert store");
+  MoeBuffers buffers;
+  buffers.input = latent_;
+  buffers.output = expertOut_;
+  buffers.scratch = latentMoeScratch_;
+  buffers.scratch.selectedExperts = routes_;
+  buffers.scratch.routingWeights = scales_;
+  const MoePlan plan = MoE::plan(latentMoeShape_, rows, {});
+  const MoeLoadPart part{&buffers, &plan};
+  w.genericMoe->stream->addLoad(graph, {&part, 1}, w.genericMoe->streamBlock, beside);
+}
+
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
   if (w.genericMoe) {
@@ -569,6 +584,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
 void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool isPrefill) const {
   routedPrepare(graph, w, rows);
   if (w.stream) w.stream->addLoad(graph, w.streamLayer, rows, isPrefill, routes_, tileDescs_);
+  else if (w.genericMoe && w.genericMoe->stream) routedLoad(graph, w, rows);
   routedExecute(graph, w, rows);
 }
 
