@@ -789,7 +789,7 @@ TEKKEN = ChatFormat(
         call_close="",
     ),
     reasoning_switch=True,
-    calls_end_reasoning=False,
+    calls_in_reasoning=False,
     message_boundary="[/INST]",
     turn_openings=("[INST]",),
     image_pad="[IMG]",
