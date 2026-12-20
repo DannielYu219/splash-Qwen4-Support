@@ -140,8 +140,8 @@ void HybridText::project(CommandGraph &graph, const Projection &projection, cons
   prepared.destination = floatOutput ? FloatOutput::Float32 : FloatOutput::BFloat16;
   if (!prepared.blocks().segments.empty() && prepared.blocks().segments.front().isFloat()) {
     const QuantizedSegment &segment = prepared.blocks().segments.front();
-    const FloatTile tile = quantizedLinear_.ggufFloatTile(rows, projection.outputSize, segment.formatId);
-    addGgufFloat(graph, input, segment, out, rows, projection.outputSize, 0, prepared.destination, tile);
+    const FloatPlan plan = quantizedLinear_.floatPlan(rows, segment);
+    addGgufFloat(graph, input, segment, out, rows, projection.outputSize, 0, prepared.destination, plan);
     return;
   }
   const LinearPlan plan = quantizedLinear_.plan(prepared, rows);
@@ -280,7 +280,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
   } else if (rows >= 16 && m.inputs % 32 == 0) {
-    const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}};
+    const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}, 0};
     graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
               {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
   } else if (!floatOutput && rows >= 9 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&

@@ -29,7 +29,7 @@ struct Lfm3Layout final : QwenHybridLayout {
                           .fullAttentionPeriod = 2,
                           .firstAttentionLayer = 2,
                           .shortConvTaps = 7,
-                          .normEpsilon = 1e-5F,
+                          .rmsEpsilon = SPLASH_RMS_EPSILON_E5,
                           .stopTokens = {124895, 124900},
                           .ffnKind = QwenFfnKind::Dense,
                           .intermediateSize = 7680},

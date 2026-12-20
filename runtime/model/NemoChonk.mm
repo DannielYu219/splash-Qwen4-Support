@@ -1954,8 +1954,20 @@ uint64_t NemoChonk::minimumExpertMemoryBytes(const std::filesystem::path &direct
   uint64_t bytes = 0;
   if (!latentSources.empty()) bytes += LatentExpertStore::minimumBytes(static_cast<uint32_t>(latentSources.size()));
   if (!genericBlocks.empty()) {
-    ops::MoeShape shape{LATENT_WIDTH, LATENT_EXPERTS, LATENT_ROUTES, LATENT_HIDDEN,
-                        ops::MoeRouter::SigmoidNormalized, 0, false, false, true, 3.16f, 0, 0, false};
+    ops::MoeShape shape{.hiddenSize = LATENT_WIDTH,
+                        .experts = LATENT_EXPERTS,
+                        .expertsPerToken = LATENT_ROUTES,
+                        .expertIntermediateSize = LATENT_HIDDEN,
+                        .router = ops::MoeRouter::SigmoidNormalized,
+                        .sharedSlices = 0,
+                        .sharedGate = false,
+                        .int8Experts = false,
+                        .gridLookupExperts = false,
+                        .selectionBias = true,
+                        .routedScale = 3.16f,
+                        .gateSoftcap = 0,
+                        .upSoftcap = 0,
+                        .trellisExperts = false};
     bytes += ExpertStore::minimumBytes(StreamedBlocks{std::move(genericBlocks), {}, {}}, shape);
   }
   return bytes;
@@ -2104,8 +2116,20 @@ struct NemoChonk::Impl final {
           opts.memoryBytes = expertStreaming.memoryBytes;
           opts.floorBytes = streamSources.empty() ? expertStreaming.floorBytes : 0;
           opts.readers = expertReaders;
-          ops::MoeShape shape{LATENT_WIDTH, LATENT_EXPERTS, LATENT_ROUTES, LATENT_HIDDEN,
-                              ops::MoeRouter::SigmoidNormalized, 0, false, false, true, 3.16f, 0, 0, false};
+          ops::MoeShape shape{.hiddenSize = LATENT_WIDTH,
+                              .experts = LATENT_EXPERTS,
+                              .expertsPerToken = LATENT_ROUTES,
+                              .expertIntermediateSize = LATENT_HIDDEN,
+                              .router = ops::MoeRouter::SigmoidNormalized,
+                              .sharedSlices = 0,
+                              .sharedGate = false,
+                              .int8Experts = false,
+                              .gridLookupExperts = false,
+                              .selectionBias = true,
+                              .routedScale = 3.16f,
+                              .gateSoftcap = 0,
+                              .upSoftcap = 0,
+                              .trellisExperts = false};
           if (!streamSources.empty()) {
             const uint64_t genericMinimum = ExpertStore::minimumBytes(streamed, shape);
             const uint64_t latentMinimum = LatentExpertStore::minimumBytes(static_cast<uint32_t>(streamSources.size()));
