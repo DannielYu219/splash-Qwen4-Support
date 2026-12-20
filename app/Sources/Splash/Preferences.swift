@@ -530,7 +530,7 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "8-bit", choices: [("exact", "Exact")], custom: nil)),
         LaunchOption(
             flag: "--expert-memory", title: "Expert cache",
-            help: "MoE expert weights kept in memory; the others are read from the SSD as needed. Auto gives them what the context leaves. All keeps every expert in memory.",
+            help: "MoE expert weights kept in memory; the others are read from the SSD as needed. Auto can give memory back under pressure, which may slow replies. Set a smaller size to keep a smaller fixed cache; experts then read from the SSD more often. All keeps every expert in memory.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
