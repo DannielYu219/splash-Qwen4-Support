@@ -28,11 +28,12 @@ struct Lfm3Layout final : QwenHybridLayout {
                           .slidingLayers = 0b1010101010,
                           .fullAttentionPeriod = 2,
                           .firstAttentionLayer = 2,
-                          .shortConvTaps = 7,
-                          .rmsEpsilon = SPLASH_RMS_EPSILON_E5,
-                          .stopTokens = {124895, 124900},
-                          .ffnKind = QwenFfnKind::Dense,
-                          .intermediateSize = 7680},
+                           .shortConvTaps = 7,
+                           .rmsEpsilon = SPLASH_RMS_EPSILON_E5,
+                           .stopTokens = {124895, 124900},
+                           .ffnKind = QwenFfnKind::Dense,
+                           .intermediateSize = 7680,
+                           .activations = ops::Int8Activations::On},
                          "LFM3-1.7B"} {}
   bool operator==(const Lfm3Layout &) const = default;
 };

@@ -89,8 +89,8 @@ public:
   }
   std::vector<Buffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                  const kv::PageStorage &kv, SpilledKvReads &spilled, QwenPrefillLayers layers,
-                                 ops::AneFfn *) override {
-    auto steps = prefillSteps(graph, chunks, kv, spilled, layers, nullptr);
+                                 ops::AneFfn *aneFfn) override {
+    auto steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
     for (auto &s : steps)
       planAttention(s);
     return addPrefillLayers(std::span(steps), *this, layers);

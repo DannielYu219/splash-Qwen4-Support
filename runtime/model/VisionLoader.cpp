@@ -31,20 +31,22 @@ Plan qwenPlan(const ops::VisionLayout &l) {
   Plan result{l.depth, l.patchSize, 0, {}};
   auto &sections = result.sections;
   const auto add = [&](std::string mlx, std::string gguf, uint32_t rows, uint32_t columns = 1,
-                       uint32_t paddedRows = 0, uint32_t paddedColumns = 0) {
-    sections.push_back({"vision_tower." + mlx, std::move(gguf), rows, columns, paddedRows ? paddedRows : rows,
-                        paddedColumns ? paddedColumns : columns});
+                       uint32_t paddedRows = 0, uint32_t paddedColumns = 0, bool projection = false) {
+    Section section{"vision_tower." + mlx, std::move(gguf), rows, columns, paddedRows ? paddedRows : rows,
+                    paddedColumns ? paddedColumns : columns};
+    section.projection = projection;
+    sections.push_back(std::move(section));
   };
   const auto affine = [&](const std::string &mlx, const std::string &gguf, uint32_t rows, uint32_t columns,
-                          uint32_t paddedRows = 0, uint32_t paddedColumns = 0) {
-    add(mlx + ".weight", gguf + ".weight", rows, columns, paddedRows, paddedColumns);
+                          uint32_t paddedRows = 0, uint32_t paddedColumns = 0, bool projection = true) {
+    add(mlx + ".weight", gguf + ".weight", rows, columns, paddedRows, paddedColumns, projection);
     add(mlx + ".bias", gguf + ".bias", rows, 1, paddedRows);
   };
   const auto norm = [&](const std::string &mlx, const std::string &gguf) {
     add(mlx + ".weight", gguf + ".weight", l.hiddenSize);
     add(mlx + ".bias", gguf + ".bias", l.hiddenSize);
   };
-  affine("patch_embed.proj", "v.patch_embd", l.hiddenSize, l.patchDimension);
+  affine("patch_embed.proj", "v.patch_embd", l.hiddenSize, l.patchDimension, 0, 0, false);
   sections.front().patch = true;
   add("pos_embed.weight", "v.position_embd.weight", l.positionGridSide * l.positionGridSide, l.hiddenSize);
   for (uint32_t i = 0; i < l.depth; ++i) {
@@ -136,21 +138,43 @@ void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &pla
     for (uint32_t frame = 0; frame < (s.patch ? 2u : 1u); ++frame) {
       std::string name = s.gguf + (frame ? ".1" : "");
       const GgufTensor &t = gguf.require(name);
-      const std::vector<uint64_t> shape = s.patch          ? std::vector<uint64_t>{p, p, 3, s.rows}
-                                          : s.columns == 1 ? std::vector<uint64_t>{s.rows}
-                                                           : std::vector<uint64_t>{s.columns, s.rows};
-      if (t.dims != shape) throw WeightStoreError("vision tensor shape mismatch: " + name);
-      const std::string dtype = ggmlTypeName(t.type);
+       std::vector<uint64_t> shape = s.patch          ? std::vector<uint64_t>{p, p, 3, s.rows}
+                                     : s.columns == 1 ? std::vector<uint64_t>{s.rows}
+                                                      : std::vector<uint64_t>{s.columns, s.rows};
+       const std::string dtype = ggmlTypeName(t.type);
+       if (dtype != "BF16" && dtype != "F16" && dtype != "F32" && dtype != "Q8_0")
+         throw WeightStoreError("vision tensor " + name + " in " + gguf.source().path().string() + " is " + dtype +
+                                "; Qwen vision preparation reads BF16, F16, F32 or Q8_0");
+       if (dtype == "Q8_0" && !s.projection)
+         throw WeightStoreError("vision tensor " + name + " is Q8_0 but is not a projection");
+       if (dtype == "Q8_0") {
+         const std::vector<uint64_t> paddedShape = s.patch ? shape
+             : s.columns == 1 ? std::vector<uint64_t>{s.storedRows}
+                              : std::vector<uint64_t>{s.storedColumns, s.storedRows};
+         if (t.dims == paddedShape && !s.patch) {
+           s.rows = s.storedRows;
+           s.columns = s.storedColumns;
+         } else if (t.dims != shape) {
+           throw WeightStoreError("vision tensor shape mismatch: " + name);
+         }
+         if (s.columns % kQuantFormats[GGUF_FMT_Q80].block_elements)
+           throw WeightStoreError("vision tensor " + name + " is Q8_0 but its row is not a whole block");
+       } else if (t.dims != shape) {
+         throw WeightStoreError("vision tensor shape mismatch: " + name);
+       }
       used.insert(name);
-      s.inputs.push_back(input(std::move(name), {&gguf.source(), dtype, t.dims, t.offset, t.bytes}));
+       vision::Input source{std::move(name), {&gguf.source(), dtype, t.dims, t.offset, t.bytes}};
+       s.inputs.push_back(std::move(source));
     }
   }
   std::string unused;
   for (const auto &t : gguf.tensors())
     if (!used.contains(t.name)) unused += (unused.empty() ? "" : ", ") + t.name;
-  if (!unused.empty())
-    throw WeightStoreError("mmproj tensors the vision tower does not use: " + unused + " (" +
-                           gguf.source().path().string() + ")");
+   if (!unused.empty())
+     throw WeightStoreError("mmproj tensors the vision tower does not use: " + unused + " (" +
+                            gguf.source().path().string() + ")");
+   static constexpr uint32_t kQwenVisionFormats[] = {GGUF_FMT_Q80};
+   vision::placeQuantizedMatrices(plan, kQwenVisionFormats);
 }
 
 // A tower's image: its sections, a safetensors checkpoint's binding to them
@@ -166,7 +190,9 @@ struct TowerImage {
 const TowerImage &towerImage(const ops::VisionLayout &layout) {
   static constexpr TowerImage kQwen{
       qwenPlan, bindCheckpoint, bindMmproj,
-      [](WeightFile &file, const ops::VisionLayout &tower, const Plan &) { return readQwenVision(file, tower); }};
+       [](WeightFile &file, const ops::VisionLayout &tower, const Plan &plan) {
+         return readQwenVision(file, tower, plan);
+       }};
   static constexpr TowerImage kInkling{inklingVisionPlan, bindInklingCheckpoint, bindInklingMmproj, readInklingVision};
   static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
                                            bindMuseGlimmerMmproj, readMuseGlimmerVision};

@@ -76,7 +76,9 @@ bool convert(const SourceTensor &tensor, const uint8_t *source, uint16_t *destin
 
 // A quantized matrix's planes (metal/abi/QuantFormat.h): its codes, and its
 // scales (and a Q4_1 block's offsets).
-GgufPlaneBytes planeBytes(const Section &s) { return ggufPlaneBytes(kQuantFormats[s.planeFormat], s.rows, s.columns); }
+GgufPlaneBytes planeBytes(const Section &s) {
+  return ggufPlaneBytes(kQuantFormats[s.planeFormat], s.storedRows, s.storedColumns);
+}
 
 // Source bytes and patch values of one task.
 struct Staging {
@@ -119,14 +121,17 @@ void writeCodes(uint32_t format, const uint8_t *codes, bool adjacent, uint8_t *r
 void addPlaneTasks(uint8_t *image, const Section &s, std::vector<std::function<void(Staging &)>> &tasks) {
   const QuantFormat &format = kQuantFormats[s.planeFormat];
   const auto parts = static_cast<uint32_t>(s.inputs.size());
-  const uint32_t partRows = s.rows / parts, groups = s.columns / kBlockValues;
-  const uint64_t rowBytes = uint64_t{groups} * format.block_bytes;
+  const uint32_t sourcePartRows = s.rows / parts, outputPartRows = s.storedRows / parts;
+  const uint32_t sourceGroups = s.columns / kBlockValues;
+  const uint32_t outputGroups = s.storedColumns / kBlockValues;
+  const uint64_t rowBytes = uint64_t{sourceGroups} * format.block_bytes;
   const auto [plane0, meta] = planeOffsets(s);
-  const auto batchRows = static_cast<uint32_t>(std::clamp<uint64_t>(kLoadStepBytes / rowBytes, 1, partRows));
+  const auto batchRows = static_cast<uint32_t>(std::clamp<uint64_t>(kLoadStepBytes / rowBytes, 1, sourcePartRows));
   for (uint32_t part = 0; part < parts; ++part)
-    for (uint32_t row = 0; row < partRows; row += batchRows) {
-      const uint32_t count = std::min(batchRows, partRows - row);
-      tasks.push_back([&s, image, plane0, meta, part, partRows, row, count, groups, rowBytes](Staging &staging) {
+    for (uint32_t row = 0; row < sourcePartRows; row += batchRows) {
+      const uint32_t count = std::min(batchRows, sourcePartRows - row);
+      tasks.push_back([&s, image, plane0, meta, part, outputPartRows, row, count, sourceGroups, outputGroups,
+                       rowBytes](Staging &staging) {
         const QuantFormat &format = kQuantFormats[s.planeFormat];
         const Input &in = s.inputs[part];
         const auto read = [&](const SourceTensor &tensor, uint64_t stride, std::vector<uint8_t> &bytes) {
@@ -136,17 +141,17 @@ void addPlaneTasks(uint8_t *image, const Section &s, std::vector<std::function<v
         const bool separate = in.scale.file != nullptr;
         const uint32_t codeBytes = format.block_bytes - format.meta_bytes;
         if (separate) {
-          read(in.tensor, uint64_t{groups} * codeBytes, staging.source);
-          read(in.scale, 2 * groups, staging.scales);
-          if (in.minimum.file) read(in.minimum, 2 * groups, staging.minima);
+          read(in.tensor, uint64_t{sourceGroups} * codeBytes, staging.source);
+          read(in.scale, 2 * sourceGroups, staging.scales);
+          if (in.minimum.file) read(in.minimum, 2 * sourceGroups, staging.minima);
         } else {
           read(in.tensor, rowBytes, staging.source);
         }
         for (uint32_t r = 0; r < count; ++r) {
-          const uint32_t n = part * partRows + imageRow(s, row + r);
-          for (uint32_t g = 0; g < groups; ++g) {
-            const uint64_t index = uint64_t{r} * groups + g;
-            const uint64_t record = quant_tile_index(n, g, groups);
+          const uint32_t n = part * outputPartRows + imageRow(s, row + r);
+          for (uint32_t g = 0; g < sourceGroups; ++g) {
+            const uint64_t index = uint64_t{r} * sourceGroups + g;
+            const uint64_t record = quant_tile_index(n, g, outputGroups);
             uint8_t *metadata = image + meta + record * format.meta_bytes;
             const uint8_t *codes;
             if (separate) {
@@ -260,8 +265,9 @@ void placeSections(Plan &plan) {
 // columns of whole pairs of blocks (a 64-input span, ggufColumnUnit) and each
 // of its `parts` stacked tensors whole 64-row plane tiles.
 bool planeShape(const Section &s, size_t parts, uint32_t format) {
-  return s.projection && parts && s.storedColumns == s.columns && s.rows / parts % QUANT_TILE_ROWS == 0 &&
-         s.columns % ggufColumnUnit(kQuantFormats[format]) == 0;
+  return s.projection && parts && s.storedRows / parts % QUANT_TILE_ROWS == 0 &&
+         s.columns % ggufColumnUnit(kQuantFormats[format]) == 0 &&
+         s.storedColumns % ggufColumnUnit(kQuantFormats[format]) == 0;
 }
 
 void requireClipMetadata(const GgufFile &gguf, std::string_view typeKey, std::string_view projectorType,
@@ -442,13 +448,13 @@ void writeVision(std::span<uint8_t> destination, const Plan &plan) {
   for (const auto &s : plan.sections) {
     if (s.inputs.empty()) continue;
     if (!s.quantizedPlanes) {
-      extents.emplace_back(s.offset, uint64_t(s.rows) * s.storedColumns * kBFloat16Bytes);
+       extents.emplace_back(s.offset, uint64_t(s.storedRows) * s.storedColumns * kBFloat16Bytes);
       continue;
     }
     const GgufPlaneBytes planes = planeBytes(s);
     const auto [plane0, meta] = planeOffsets(s);
     const QuantFormat &f = kQuantFormats[s.planeFormat];
-    const GgufTensorDescriptor descriptor{f.ggml_type,   s.rows,        s.columns, f.plane0_bytes, f.plane1_bytes,
+      const GgufTensorDescriptor descriptor{f.ggml_type,   s.storedRows, s.storedColumns, f.plane0_bytes, f.plane1_bytes,
                                           f.meta_bytes,  f.meta_groups, planes.plane0, 0,          planes.meta};
     const auto bytes = descriptor.encode();
     std::memcpy(destination.data() + s.offset, bytes.data(), bytes.size());

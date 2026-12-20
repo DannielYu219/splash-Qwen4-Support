@@ -5391,9 +5391,9 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
   return std::visit(
       [](const auto &weights) {
         std::vector<ops::SwiGluProjections> layers;
-        // The split ends in a residual add. Sandwich norms must run before that add.
-        if (weights.layout.shortConvTaps)
-          return layers;
+        // The split applies only to each layer's dense FFN; the target still
+        // runs its mixer (including short convolution) on the GPU before the
+        // FFN join. Sandwich norms must run before the residual add.
         for (const auto &layer : weights.layers) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);
           if (!dense) return std::vector<ops::SwiGluProjections>{};
