@@ -384,6 +384,15 @@ def vocabulary(path: Path) -> int:
     elif (root / "draft/config.json").is_file():
         config = "draft/config.json"
         size = models.read_json(root / config).get("vocab_size")
+        # DFlash drafts may state only their reduced candidate vocabulary
+        # (`draft_vocab`). The server's coverage is the target vocabulary, so
+        # fall back to the target config instead of treating draft_vocab as the
+        # model's vocabulary size.
+        if type(size) is not int or size <= 0:
+            config = "config.json"
+            data = models.read_json(root / config)
+            text = data.get("text_config")
+            size = (text if isinstance(text, dict) else data).get("vocab_size")
     else:
         config = "config.json"
         data = models.read_json(root / config)
