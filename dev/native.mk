@@ -1084,6 +1084,13 @@ benchmark-gguf-moe: $(TEST_GGUF_MOE_BENCHMARK) $(LIB)
 benchmark-backend: preflight $(TARGET) $(TEST_BACKEND_BENCHMARK) $(LIB)
 	$(TEST_BACKEND_BENCHMARK) $(LIB) "$(MODEL_ROOT)"
 
+$(ENGINE_TEST_BUILD)/lfm3-conv-benchmark: dev/benchmarks/lfm3_conv_benchmark.mm $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $< $(ENGINE_LIBRARY) $(ENGINE_LINKFLAGS) -o $@
+
+.PHONY: benchmark-lfm3-conv
+benchmark-lfm3-conv: $(ENGINE_TEST_BUILD)/lfm3-conv-benchmark $(LIB)
+	$(ENGINE_TEST_BUILD)/lfm3-conv-benchmark $(LIB)
+
 # CPU tests that also run under the sanitizers: each is built three times
 # from the same sources, once as the CPU tests above are and once under each
 # sanitizer, or twice for a test that starts no thread, which runs under ASan

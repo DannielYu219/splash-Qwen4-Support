@@ -287,7 +287,7 @@ AneFfn::Memory AneFfn::allocate(const Shape &shape, End end, MakeBuffer &&buffer
   memory.signs = buffer(ANE_FFN_INTERMEDIATE_BLOCK * sizeof(float), "ane ffn signs");
   memory.rotated = buffer(uint64_t{kMaximumRows} * shape.hidden * sizeof(_Float16), "ane ffn rotated input");
   memory.status = buffer(sizeof(uint32_t), "ane ffn status");
-  if (end == End::PostNorm)
+  if (end != End::Residual)
     memory.zeros = buffer(uint64_t{kMaximumRows} * shape.hidden * sizeof(uint16_t), "ane ffn zeros");
   for (const uint32_t width : shape.inputSegments) memory.inputs.push_back(surface(width, kMaximumRows, Element::Int8));
   memory.tokenScale = surface(1, kMaximumRows, Element::Float16);
@@ -739,7 +739,7 @@ void AneFfn::add(metal::CommandGraph &graph, uint32_t layer, const PrefillFfnBuf
     throw std::logic_error(postNorm ? "ANE FFN split of FFNs that end on their residual given a post norm"
                                     : "ANE FFN split of FFNs that end in a post norm given none");
   if (!postNorm) {
-    encode(graph, layer, ffn, residual, output, rows, Parts::Both);
+    encode(graph, layer, ffn, end_ == End::Output ? memory_.zeros : residual, output, rows, Parts::Both);
     return;
   }
   // The post norm adds to its fp32 stream in place.
@@ -974,7 +974,8 @@ double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFf
     }
     metal::CommandGraph graph;
     for (uint32_t layer = 0; layer < count; ++layer) {
-      const metal::MetalBuffer &residual = hidden[layer & 1], &output = hidden[(layer & 1) ^ 1];
+      const metal::MetalBuffer &residual = end_ == End::Output ? memory_.zeros : hidden[layer & 1];
+      const metal::MetalBuffer &output = hidden[(layer & 1) ^ 1];
       if (way == Way::Gpu)
         linear_.addSwiGlu(graph, layers[layer], ffn, residual, output, rows);
       else {

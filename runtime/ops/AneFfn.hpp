@@ -82,7 +82,8 @@ public:
   // so that it runs once join() has added the ANE's part: the GPU's part then
   // adds its down projection to rows of zeros, as the prefill tiles read a
   // view of leading inputs only with their residual epilogue (Linear.cpp).
-  enum class End : uint8_t { Residual, PostNorm };
+  // Output leaves the joined BF16 FFN rows for a target-specific post norm.
+  enum class End : uint8_t { Residual, PostNorm, Output };
   // The most evaluations the ANE's client holds in flight for a program (its
   // queue depth, macOS 26.5 and 27.0), which a command queues all of as the
   // GPU starts it (commit()): one a layer of each step, but a command's

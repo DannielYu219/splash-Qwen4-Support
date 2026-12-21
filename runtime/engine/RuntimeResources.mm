@@ -1725,10 +1725,10 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
   // How its FFNs end, as its layout says (QwenTargetDimensions::ffnEndsOnResidual).
-  const ops::AneFfn::End end =
-      std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
-          ? ops::AneFfn::End::Residual
-          : ops::AneFfn::End::PostNorm;
+  const ops::AneFfn::End end = std::visit([](const auto &layout) {
+    if (layout.shortConvTaps) return ops::AneFfn::End::Output;
+    return layout.ffnEndsOnResidual ? ops::AneFfn::End::Residual : ops::AneFfn::End::PostNorm;
+  }, loaded.descriptor.target);
   model.plannedBytes = [layers, end](uint32_t aneUnits) {
     return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end);
   };

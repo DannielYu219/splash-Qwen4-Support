@@ -14,7 +14,9 @@ inline void rope(metal::CommandGraph &graph, metal::BufferList buffers, Params p
   graph.add("lfm3_rope", std::move(buffers), params, {1, rows, 1}, {64, 1, 1});
 }
 inline void conv(metal::CommandGraph &graph, metal::BufferList buffers, Params params, uint32_t rows) {
-  graph.add("lfm3_conv", std::move(buffers), params, {8, rows, 1}, {256, 1, 1});
+  const bool prefill = !params[2] && rows >= 4;
+  graph.add(prefill ? "lfm3_conv_prefill" : "lfm3_conv", std::move(buffers), params,
+            {8, prefill ? (rows + 3) / 4 : rows, 1}, {256, 1, 1});
 }
 inline void history(metal::CommandGraph &graph, metal::BufferList buffers, Params params) {
   graph.add("lfm3_history", std::move(buffers), params, {8, 1, 1}, {256, 1, 1});
