@@ -46,6 +46,34 @@ inline float lfm3_bu(device const bfloat *x, uint r, uint c) {
   return float(x[r * 6144 + c]) * float(x[r * 6144 + 4096 + c]);
 }
 
+// Four consecutive prefill outputs per thread. Reuse the ten B*U values
+// and seven weights instead of loading 28 pairs and 28 weights. Decode's
+// tree walk and acceptance tape remain on the original kernel below.
+kernel void lfm3_conv_prefill(device const bfloat *x, device const float *w, device const float *history,
+                              device bfloat *out, device float *, device const SplashLaneRows *lanes,
+                              device const SplashTreeRow *, constant uint4 &p,
+                              uint2 g [[thread_position_in_grid]]) {
+  const SplashLaneRows lane = lanes[p.x];
+  const uint first = g.y * 4, c = g.x;
+  if (first >= lane.rows) return;
+  float values[10];
+  for (uint k = 0; k < 10; ++k) {
+    const int at = int(first) + int(k) - 6;
+    values[k] = at < 0 ? history[(p.y * 6 + uint(at + 6)) * 2048 + c]
+                       : uint(at) < lane.rows ? lfm3_bu(x, lane.first + uint(at), c) : 0.f;
+  }
+  float sums[4] = {0.f, 0.f, 0.f, 0.f};
+  // Preserve each output's tap accumulation order and its final BF16 round.
+  for (int k = 6; k >= 0; --k) {
+    const float weight = w[c * 7 + k];
+    for (uint r = 0; r < 4; ++r) sums[r] += values[r + k] * weight;
+  }
+  for (uint r = 0; r < 4 && first + r < lane.rows; ++r) {
+    const uint row = lane.first + first + r;
+    out[row * 2048 + c] = bfloat(sums[r] * float(x[row * 6144 + 2048 + c]));
+  }
+}
+
 // Each branch reads only its ancestors. Cache B*U for the later acceptance pass.
 kernel void lfm3_conv(device const bfloat *x, device const float *w, device const float *history, device bfloat *out,
                       device float *tape, device const SplashLaneRows *lanes, device const SplashTreeRow *tree,

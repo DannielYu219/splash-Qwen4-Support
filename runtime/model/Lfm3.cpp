@@ -150,8 +150,15 @@ public:
              c.outputProjection, op.plan(c.outputProjection, s.rows));
     }
     norm(graph, b.attentionOutput, l.mixerNorm, out, s.rows, in);
+    // The sandwich norm must read the complete FFN before adding its residual.
+    if (s.aneFfn) s.aneFfn->join(graph);
     norm(graph, out, l.ffnNorm, b.normalized, s.rows);
-    op.addSwiGlu(graph, *denseFfn(l), b.ffn(), {}, b.attentionOutput, s.rows);
+    if (s.splitsFfn()) {
+      s.aneFfn->add(graph, i, b.ffn(), {}, b.attentionOutput, s.rows);
+      s.aneFfn->join(graph);
+    } else {
+      op.addSwiGlu(graph, *denseFfn(l), b.ffn(), {}, b.attentionOutput, s.rows);
+    }
     norm(graph, b.attentionOutput, l.outputNorm, out, s.rows, out);
   }
   void addPrefillExperts(PrefillStep &s, uint32_t i) const { addDraftCapture(s, i, s.buffers.hidden[1 - i % 2]); }
