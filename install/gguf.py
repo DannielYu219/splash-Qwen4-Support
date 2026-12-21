@@ -1282,7 +1282,13 @@ class Architecture:
 
 # The GGUF text architectures Splash serves, by general.architecture.
 ARCHITECTURES = {
-    "lfm3": Architecture("lfm3", moe=False, flat=True, text_config=lfm3_text_config),
+    "lfm3": Architecture(
+        "lfm3",
+        moe=False,
+        flat=True,
+        text_config=lfm3_text_config,
+        per_layer_kv=True,
+    ),
     "qwen35": Architecture("qwen3_5_text", moe=False),
     "qwen35moe": Architecture("qwen3_5_moe_text", moe=True),
     "qwen4exp": Architecture("qwen4_exp_text", moe=True),
