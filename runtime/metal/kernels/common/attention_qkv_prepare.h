@@ -25,7 +25,7 @@
 // the layer's pages store them (splash_store_kv_slot), before any tile of
 // the attention reads them.
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, bool Gated, class W, typename CacheElement,
-          bool ValuesTokenMajor, class Epsilon = RmsEpsilon, bool GatesAfterQueries = false>
+           bool ValuesTokenMajor, class Epsilon = RmsEpsilon, bool GatesAfterQueries = false>
 inline void full_qkv_storage_phase(
     device const bfloat *qkv, device const W *q_norm,
     device const W *k_norm, device const float *rope_cos,
@@ -95,4 +95,45 @@ inline void full_qkv_storage_phase(
   }
   splash_store_kv_slot<KHeads, HeadDim, CacheElement, ValuesTokenMajor>(
       page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group);
+}
+
+template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, typename CacheElement,
+          bool ValuesTokenMajor, class Epsilon = RmsEpsilon>
+inline void full_qkv_storage_phase_no_norm(
+    device const bfloat *qkv, device const float *, device const float *, device const float *rope_cos,
+    device const float *rope_sin, device bfloat *queries, device const SplashKvPage *page_table,
+    device const SplashLaneRows *layout, constant SplashAttentionParams &params, threadgroup float *maxima,
+    uint3 group, uint thread_index, uint lane, uint simd_group) {
+  static_assert(QHeads % KHeads == 0);
+  constexpr uint QWidth = QHeads * HeadDim, KWidth = KHeads * HeadDim, PackedStride = QWidth + 2 * KWidth;
+  const uint sequence_row = group.y;
+  constant SplashAttentionSequence &sequence = params.sequence[group.z];
+  const bool query = group.x < QHeads;
+  const bool stores = !query && splash_attention_rows_valid(params, sequence) && sequence_row < sequence.row_bound;
+  const SplashKvPage page = stores ? splash_store_page(page_table, sequence, sequence_row) : SPLASH_KV_PAGE_ABSENT;
+  const SplashAttentionRows rows = splash_attention_rows(layout, params, group.z);
+  if (sequence_row >= rows.rows || (!query && !stores)) return;
+  const uint head_index = query ? group.x : group.x - QHeads;
+  const ulong packed = ulong(rows.first) + sequence_row;
+  device const bfloat *source = query ? qkv + packed * PackedStride + head_index * HeadDim
+                                      : qkv + packed * PackedStride + QWidth + head_index * HeadDim;
+  bfloat result = source[thread_index];
+  if constexpr (RotaryPairs != 0) {
+    if (thread_index < 2 * RotaryPairs) {
+      const uint pair = thread_index % RotaryPairs;
+      const float first = float(source[pair]), second = float(source[pair + RotaryPairs]);
+      const float cosine = rope_cos[packed * RotaryPairs + pair], sine = rope_sin[packed * RotaryPairs + pair];
+      result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
+                                          : bfloat(second * cosine + first * sine);
+    }
+  }
+  if (query) {
+    const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
+    queries[((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + sequence_row) *
+                 (QHeads / KHeads) + local_head) * HeadDim + thread_index] = result;
+  } else {
+    splash_store_kv_slot<KHeads, HeadDim, CacheElement, ValuesTokenMajor>(
+        page, sequence, params.kv, maxima, head_index, sequence_row, result, source[KWidth + thread_index],
+        thread_index, lane, simd_group);
+  }
 }

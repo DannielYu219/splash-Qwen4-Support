@@ -95,6 +95,7 @@ struct CompiledAttention final {
   kv::Formats formats = kv::kElementFormats;
   bool gatesAfterQueries = false;
   double normEpsilon = SPLASH_RMS_EPSILON;
+  bool noQkNorm = false;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -106,6 +107,8 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{16, 4, 128, kv::Reads::EveryPage, false, false, 64, false, 255, "_kv4_g4_d128", "_kv4_d128",
                       kv::kElementFormats, false, SPLASH_RMS_EPSILON_E5},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    CompiledAttention{48, 8, 128, kv::Reads::EveryPage, false, false, 64, false, 0, "_kv8_g6_d128", "_kv8_d128",
+                      kv::kElementFormats, false, SPLASH_RMS_EPSILON, true},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
                       kv::kElementFormats, true, SPLASH_RMS_EPSILON_E5},
 };
@@ -163,6 +166,7 @@ std::string commitKernel(kv::Layout layout) { return kernelName(kernelFormat(lay
 // share a stored type and an epsilon, the one the geometry's kernels compute.
 std::string qkNormKernel(std::string_view name, const CompiledAttention &compiled, const NormWeights &queryNorm,
                          const NormWeights &keyNorm, uint32_t headDimension) {
+  if (compiled.noQkNorm) return std::string(name) + "_f32";
   if (queryNorm.epsilon != compiled.normEpsilon)
     throw std::invalid_argument("no attention kernel for the q/k norms' epsilon");
   std::string kernel = normKernel(name, queryNorm, headDimension);

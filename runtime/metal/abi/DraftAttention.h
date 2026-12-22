@@ -12,17 +12,18 @@
 // ops::DraftAttention accepts, each of 128-dimension heads, as
 // X(query heads, KV heads, suffix, KV suffix): the suffix ends the names of a
 // pair's kernels and the KV suffix those of its context writers, which read
-// the KV heads alone. 32 query heads over 8 KV heads (a q|k|v row of 6144
-// values, an attention row of 4096), 16 over 2 (2560 and 2048) and 16 over 4
-// (3072 and 2048). The attention core runs four query heads of one KV head
-// over the eight query rows together, as 32 attention rows, a query group: a
-// KV head of 32/8 or 16/4 is one group, one of 16/2 two. The first pair is
+// the KV heads alone. 32 query heads over 8 KV heads (6144 q|k|v and 4096
+// attention width), 16 over 2 (2560 and 2048), 16 over 4 (3072 and 2048),
+// and Nanbeige's 48 over 8 (8192 and 6144). The attention core normally runs
+// four query heads of one KV head over the eight query rows together; Nanbeige
+// runs three two-head groups per KV head to represent its six-query GQA ratio.
+// The first pair is
 // SPLASH_DRAFT_KV_HEADS, a draft's unless its config states others; its
 // kernels that compute the q/k norms, the prepare and the context writers,
 // are compiled for norms of epsilon 1e-5 as well as SPLASH_RMS_EPSILON (_e5
 // after their names, metal/abi/ExecutionGeometry.h), for a draft whose family
 // states it. The 16/4 pair's norms are epsilon 1e-5 as well.
-#define SPLASH_DRAFT_HEAD_PAIRS(X) X(32u, 8u, , ) X(16u, 2u, _q16kv2, _kv2) X(16u, 4u, _q16kv4, _kv4)
+#define SPLASH_DRAFT_HEAD_PAIRS(X) X(32u, 8u, , ) X(16u, 2u, _q16kv2, _kv2) X(16u, 4u, _q16kv4, _kv4) X(48u, 8u, _q48kv8, _kv8)
 #define SPLASH_DRAFT_QUERY_HEADS 32u
 #define SPLASH_DRAFT_KV_HEADS 8u
 #define SPLASH_DRAFT_HEAD_DIMENSION 128u
@@ -39,6 +40,15 @@ inline constexpr uint32_t draft_qkv_width(uint32_t query_heads, uint32_t kv_head
 }
 inline constexpr uint32_t draft_query_groups(uint32_t query_heads) {
   return query_heads / SPLASH_DRAFT_GROUP_QUERY_HEADS;
+}
+inline constexpr uint32_t draft_query_group_heads(uint32_t query_heads, uint32_t kv_heads) {
+  return query_heads / kv_heads == 6 ? 2u : SPLASH_DRAFT_GROUP_QUERY_HEADS;
+}
+inline constexpr uint32_t draft_query_groups(uint32_t query_heads, uint32_t kv_heads) {
+  return query_heads / draft_query_group_heads(query_heads, kv_heads);
+}
+inline constexpr uint32_t draft_query_group_rows(uint32_t query_heads, uint32_t kv_heads) {
+  return draft_query_group_heads(query_heads, kv_heads) * SPLASH_DRAFT_QUERY_ROWS;
 }
 // Whether the kernels are compiled for the pair (SPLASH_DRAFT_HEAD_PAIRS).
 inline constexpr bool draft_heads_compiled(uint32_t query_heads, uint32_t kv_heads) {

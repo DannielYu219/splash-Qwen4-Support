@@ -73,3 +73,35 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
 }
 
 } // namespace splash::model
+
+namespace splash::model {
+
+const ops::BlockMoeWeights *qwenMoeBlock(const NanbeigeLayerWeights &) noexcept { return nullptr; }
+std::optional<ops::SwiGluProjections> denseFfn(const NanbeigeLayerWeights &layer) noexcept {
+  return ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
+}
+
+NanbeigeWeights loadNanbeigeWeights(metal::MetalBackend &backend, NanbeigeLayout layout,
+                                    const QwenTargetFiles &files) {
+  const auto readFfn = [&](WeightFile &file, NanbeigeLayerWeights &layer, const BlockTargetFormat &format, uint32_t) {
+    layer.gateProjection = format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
+    layer.upProjection = format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
+    layer.downProjection = format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
+  };
+  NanbeigeWeights weights = loadQwenTarget<NanbeigeWeights>(
+      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
+        return readQwenTargetWeights<NanbeigeWeights>(layout, loader, format, readFfn);
+      });
+  metal::MetalBuffer unusedNorm = backend.allocateBuffer(layout.attentionHeadDimension * sizeof(float),
+                                                          metal::BufferStorage::Shared, "nanbeige-unused-qk-norm");
+  std::fill_n(static_cast<float *>(unusedNorm.contents()), layout.attentionHeadDimension, 1.0F);
+  for (NanbeigeLayerWeights &layer : weights.layers) {
+    auto *attention = std::get_if<QwenAttentionWeights>(&layer.mixer);
+    if (!attention) throw WeightStoreError("Nanbeige physical layer is not full attention");
+    attention->queryNorm = {.buffer = unusedNorm, .float32 = true, .epsilon = layout.rmsEpsilon};
+    attention->keyNorm = {.buffer = unusedNorm, .float32 = true, .epsilon = layout.rmsEpsilon};
+  }
+  return weights;
+}
+
+} // namespace splash::model

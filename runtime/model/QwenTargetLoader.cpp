@@ -27,8 +27,10 @@ QwenAttentionWeights readQwenAttention(WeightFile &file, const BlockTargetFormat
   const uint32_t queryColumns = target.attentionGatesAfterQueries ? 2 * target.attentionWidth : 0;
   attention.inputProjection = format.fused(file, target.packedFullWidth, target.hiddenSize,
                                            {{"attn-q", queryColumns}, "attn-k", "attn-v"});
-  attention.queryNorm = format.norm(file, target.attentionHeadDimension, "query-norm");
-  attention.keyNorm = format.norm(file, target.attentionHeadDimension, "key-norm");
+  if (target.attentionQkNorm) {
+    attention.queryNorm = format.norm(file, target.attentionHeadDimension, "query-norm");
+    attention.keyNorm = format.norm(file, target.attentionHeadDimension, "key-norm");
+  }
   attention.outputProjection = format.projection(file, target.hiddenSize, target.attentionWidth, "attention-output");
   return attention;
 }

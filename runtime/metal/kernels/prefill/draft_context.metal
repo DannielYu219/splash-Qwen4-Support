@@ -50,6 +50,7 @@ SPLASH_DRAFT_HEAD_PAIRS(SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR)
 #undef SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR
 SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv_e5, SPLASH_DRAFT_KV_HEADS, RmsEpsilonE5)
 SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv_kv4_e5, 4u, RmsEpsilonE5)
+SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv_kv8_e5, 8u, RmsEpsilonE5)
 
 kernel void
 prefill_draft_context_store(device const bfloat *context [[buffer(0)]],

@@ -409,6 +409,12 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
   requireEqual(requireString(rope, typeKey, typeLabel), "default", name, typeLabel);
 }
 
+void validateTextConfig(NSDictionary *text, const NanbeigeLayout &target, TargetSource source) {
+  if (source != TargetSource::Gguf)
+    throw std::invalid_argument("Nanbeige requires a GGUF target");
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+}
+
 // The whole numbers of a JSON array, which must be `expected`, in order.
 void requireWholes(NSArray *values, std::span<const uint32_t> expected, std::string_view source,
                    const std::string &label) {
@@ -1206,9 +1212,11 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   requireNumbers(draft, "checkpoint", "draft config",
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
-                  {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
-                  {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", target.rmsEpsilon}});
+                  {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION}});
+  if (stated(draft, @"sliding_window"))
+    requireNumbers(draft, "checkpoint", "draft config", {{"sliding_window", ExecutionLimits::draftContextTokens}});
+  if (stated(draft, @"rms_norm_eps"))
+    requireNumbers(draft, "checkpoint", "draft config", {{"rms_norm_eps", target.rmsEpsilon}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
   // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
@@ -1216,7 +1224,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
       .kv = requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
-      .causal = requireBoolean(draft, @"is_causal", "draft config is_causal")};
+      .causal = stated(draft, @"is_causal") ? requireBoolean(draft, @"is_causal", "draft config is_causal") : false};
   requireBooleans(draft, "draft config",
                   {{"attention_bias", false},
                    {"tie_word_embeddings", false}});
@@ -1285,7 +1293,8 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // The block it was trained to fill: the kernels' rows or more, of which a
   // cycle drafts the first (Ornith-1.5-122B's fills 16). Its weights have no
   // part of the block's length.
-  if (requireWhole(flash[@"block_size"], "draft config dflash_config block_size") <
+  id blockSize = stated(flash, @"block_size") ? flash[@"block_size"] : draft[@"block_size"];
+  if (requireWhole(blockSize, "draft config block_size") <
       ExecutionLimits::draftQueryRows)
     throw std::invalid_argument("draft config dflash_config block_size is less than the " +
                                 std::to_string(ExecutionLimits::draftQueryRows) + " rows a cycle drafts");
@@ -1356,8 +1365,21 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // Every layer slides (layer_types), as the draft kernels attend each
   // layer's window (sliding_window) alone: a full layer read as sliding
   // drafts from keys it was not trained on, and decodes slower.
-  requireLayerTypes(requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
-                    [](uint32_t) { return @"sliding_attention"; }, "checkpoint", "draft config layer_types");
+  if (stated(draft, @"layer_types")) {
+    NSArray *types = requireArray(draft, @"layer_types", "draft config layer_types");
+    if (types.count != layout.layers)
+      throw std::invalid_argument("draft config layer_types count mismatch");
+    const bool nanbeige = target.weightLayers == 22 && target.layers == 44 && target.hiddenSize == 3072;
+    for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+      const bool valid = nanbeige
+                             ? ([types[layer] isEqual:@"sliding_attention"] || [types[layer] isEqual:@"full_attention"])
+                             : [types[layer] isEqual:@"sliding_attention"];
+      if (!valid)
+        throw std::invalid_argument("draft config layer_types " + std::to_string(layer) +
+                                    (nanbeige ? " must be full_attention or sliding_attention"
+                                              : " must be sliding_attention"));
+    }
+  }
   return layout;
 }
 

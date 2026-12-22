@@ -192,6 +192,10 @@ QWEN35_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
     r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+LLAMA3_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # The qwen4 profile: Qwen3.5's vocabulary, merges and pattern, as Qwen4's
 # tiktoken tokenizer splits and merges text and its tokenizer-compat
 # tokenizer.json states: no normalizer, and a piece the vocabulary holds whole
@@ -233,6 +237,7 @@ LFM2_PATTERN = (
 # (its release's own GGUF states inkling2), and its vocabulary holds no piece
 # its merges do not make, so both labels tokenize its text alike.
 TOKENIZER_PROFILES = {
+    "nanbeige": ((LLAMA3_PATTERN,), False, False),
     "lfm2": ((LFM2_PATTERN,), False, True),
     "qwen35": ((QWEN35_PATTERN,), True, False),
     "qwen4": ((QWEN35_PATTERN,), False, True),
@@ -392,6 +397,10 @@ def tekken_files(metadata):
 def tokenizer_files(metadata):
     model_kind = metadata.require("tokenizer.ggml.model", str)
     pre = metadata.require("tokenizer.ggml.pre", str)
+    if pre == "default" and metadata.values.get("general.architecture") == "nanbeige":
+        pre = "nanbeige"
+    if model_kind == "llama" and pre == "nanbeige":
+        return nanbeige_tokenizer_files(metadata)
     if model_kind == "gpt2" and pre == "tekken-num3":
         return tekken_files(metadata)
     from tokenizers import (
@@ -406,7 +415,7 @@ def tokenizer_files(metadata):
     from tokenizers import models as token_models
 
     if (
-        model_kind != "gpt2"
+        (model_kind != "gpt2" and not (model_kind == "llama" and pre == "nanbeige"))
         or (profile := TOKENIZER_PROFILES.get(pre)) is None
         # llama4 names no family's tokenizer (TOKENIZER_PROFILES) and is taken
         # from Muse Glimmer's GGUFs alone: another family's would lose its own
@@ -548,6 +557,84 @@ def tokenizer_files(metadata):
     }
 
 
+def nanbeige_tokenizer_files(metadata):
+    """Reconstruct Nanbeige's SentencePiece-style Unigram tokenizer from its
+    GGUF tokens/scores and explicit special-token metadata."""
+    from tokenizers import AddedToken, Tokenizer, decoders, pre_tokenizers, processors
+    from tokenizers import models as token_models
+
+    tokens = metadata.require("tokenizer.ggml.tokens", list)
+    scores = metadata.require("tokenizer.ggml.scores", list)
+    types = metadata.require("tokenizer.ggml.token_type", list)
+    if (
+        not tokens
+        or len(scores) != len(tokens)
+        or len(types) != len(tokens)
+        or not all(isinstance(token, str) and token for token in tokens)
+        or len(set(tokens)) != len(tokens)
+        or not all(type(score) is float for score in scores)
+        or any(kind not in (NORMAL_TOKEN, CONTROL_TOKEN, USER_DEFINED_TOKEN, UNUSED_TOKEN, 6) for kind in types)
+    ):
+        raise ModelError("invalid or unsupported Nanbeige Unigram vocabulary")
+    unknown = metadata.require("tokenizer.ggml.unknown_token_id", int)
+    if not 0 <= unknown < len(tokens):
+        raise ModelError("invalid Nanbeige unknown token id")
+    try:
+        backend = Tokenizer(
+            token_models.Unigram(list(zip(tokens, scores, strict=True)), unk_id=unknown, byte_fallback=True)
+        )
+        backend.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="always")
+        backend.decoder = decoders.Sequence(
+            [decoders.ByteFallback(), decoders.Metaspace(replacement="▁", prepend_scheme="always")]
+        )
+    except Exception as error:
+        raise ModelError("invalid Nanbeige Unigram vocabulary") from error
+
+    control = {
+        index: kind == CONTROL_TOKEN
+        for index, kind in enumerate(types)
+        if kind in (CONTROL_TOKEN, USER_DEFINED_TOKEN)
+    }
+    backend.add_tokens(
+        [AddedToken(tokens[index], normalized=False, special=is_special) for index, is_special in control.items()]
+    )
+    template = metadata.require("tokenizer.chat_template", str)
+    add_bos = metadata.values.get("tokenizer.ggml.add_bos_token", False)
+    if type(add_bos) is not bool or metadata.values.get("tokenizer.ggml.add_eos_token", False) is not False:
+        raise ModelError("unsupported Nanbeige automatic BOS/EOS settings")
+    bos = special_token(metadata, "bos", optional=True)
+    eos = special_token(metadata, "eos")
+    padding = special_token(metadata, "padding", optional=True)
+    if add_bos:
+        if bos is None or ("bos_token" not in template and "<|im_start|>" not in template):
+            raise ModelError("Nanbeige GGUF inserts BOS but its chat template does not name the BOS token")
+        if "bos_token" in template:
+            backend.post_processor = processors.TemplateProcessing(
+                single="bos:0 $A:0",
+                special_tokens=[{"id": "bos", "ids": [bos], "tokens": [tokens[bos]]}],
+            )
+    config = {
+        "tokenizer_class": "TokenizersBackend",
+        "model_max_length": metadata.positive("nanbeige.context_length"),
+        "clean_up_tokenization_spaces": False,
+        "bos_token": None if bos is None else tokens[bos],
+        "eos_token": tokens[eos],
+        "pad_token": None if padding is None else tokens[padding],
+        "added_tokens_decoder": {
+            str(index): {
+                "content": tokens[index], "special": is_special, "normalized": False,
+                "single_word": False, "lstrip": False, "rstrip": False,
+            }
+            for index, is_special in control.items()
+        },
+    }
+    return {
+        "tokenizer/tokenizer.json": backend.to_str().encode(),
+        "tokenizer/tokenizer_config.json": models.json_bytes(config),
+        "tokenizer/chat_template.jinja": template.encode(),
+    }
+
+
 def special_token(metadata, name, *, optional=False):
     """The ID the header gives its special token `name`
     (tokenizer.ggml.<name>_token_id), a control token of its vocabulary; None
@@ -590,8 +677,11 @@ def model_config(metadata, vision=None):
         # family; the engine plans, sizes and loads them by this count.
         fields["num_experts"] = "expert_count"
     text = {name: layer_size(metadata, arch, key) for name, key in fields.items()}
+    layers = loaded_layers(metadata, arch)
+    if arch == "nanbeige":
+        layers *= metadata.require("nanbeige.num_loops", int)
     text.update(
-        num_hidden_layers=loaded_layers(metadata, arch),
+        num_hidden_layers=layers,
         model_type=architecture.model_type,
         vocab_size=len(metadata.require("tokenizer.ggml.tokens", list)),
     )
@@ -1282,6 +1372,7 @@ class Architecture:
 
 # The GGUF text architectures Splash serves, by general.architecture.
 ARCHITECTURES = {
+    "nanbeige": Architecture("nanbeige", moe=False),
     "lfm3": Architecture(
         "lfm3",
         moe=False,

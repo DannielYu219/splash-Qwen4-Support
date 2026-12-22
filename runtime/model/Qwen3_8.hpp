@@ -50,6 +50,33 @@ struct Qwen3_8Layout final : QwenHybridLayout {
   bool operator==(const Qwen3_8Layout &) const = default;
 };
 
+struct NanbeigeLayout final : QwenHybridLayout {
+  static constexpr std::string_view modelType = "nanbeige";
+  static constexpr std::string_view ggufArchitecture = "nanbeige";
+  constexpr NanbeigeLayout()
+      : QwenHybridLayout{{.nativeContextTokens = 524'288, .layers = 44, .weightLayers = 22,
+                          .hiddenSize = 3072, .vocabularySize = 166144, .packedFullWidth = 8192,
+                          .attentionWidth = 6144, .attentionQueryHeads = 48, .attentionKvHeads = 8,
+                          .attentionHeadDimension = 128, .attentionGate = false, .attentionQkNorm = false,
+                          .attentionNormMean = 1.0F, .rotaryPairs = 64, .rotaryTheta = 120'000'000.0F,
+                          .fullAttentionPeriod = 1, .rmsEpsilon = 1e-5, .maskToken = 166143, .stopTokens = {166101},
+                          .ffnKind = QwenFfnKind::Dense, .intermediateSize = 10752,
+                          .activations = ops::Int8Activations::On},
+                         "Nanbeige4.3-3B"} {}
+  bool operator==(const NanbeigeLayout &) const = default;
+};
+
+struct NanbeigeLayerWeights final {
+  ops::NormWeights inputNorm;
+  QwenMixerWeights mixer;
+  ops::NormWeights postAttentionNorm;
+  ops::Projection gateProjection, upProjection, downProjection;
+};
+
+using NanbeigeWeights = QwenTargetWeights<NanbeigeLayout, NanbeigeLayerWeights>;
+[[nodiscard]] NanbeigeWeights loadNanbeigeWeights(metal::MetalBackend &, NanbeigeLayout,
+                                                   const QwenTargetFiles &);
+
 struct Qwen3_8LayerWeights final {
   ops::NormWeights inputNorm;
   QwenMixerWeights mixer;
@@ -62,6 +89,8 @@ struct Qwen3_8LayerWeights final {
 // Its every layer's FFN is dense (QwenTarget.hpp's qwenMoeBlock).
 [[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &layer) noexcept;
 [[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept;
+[[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const NanbeigeLayerWeights &) noexcept;
+[[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const NanbeigeLayerWeights &) noexcept;
 
 using Qwen3_8Weights = QwenTargetWeights<Qwen3_8Layout, Qwen3_8LayerWeights>;
 

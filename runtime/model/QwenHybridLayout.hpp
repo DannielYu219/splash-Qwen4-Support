@@ -50,6 +50,7 @@ struct QwenTargetDimensions {
   uint32_t nativeContextTokens = 0;
   uint32_t yarnContextTokens = 0;
   uint32_t layers = 0;
+  uint32_t weightLayers = 0;
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
   uint32_t packedGdnWidth = 0;
@@ -69,6 +70,7 @@ struct QwenTargetDimensions {
   // after its queries, by whose sigmoid the attention's output rows multiply
   // (Qwen3.5's attn_output_gate); else it holds the queries alone.
   bool attentionGate = true;
+  bool attentionQkNorm = true;
   // Whether that gate follows every query head's queries, the gates in the
   // heads' order ([q | gate], Muse Glimmer's), rather than each head's queries
   // ([q_h | gate_h]): the attention's kernels are compiled for one of the two
@@ -244,6 +246,9 @@ struct QwenTargetDimensions {
     if (shortConvTaps)
       return (layers - firstAttentionLayer + fullAttentionPeriod - 1) / fullAttentionPeriod;
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
+  }
+  [[nodiscard]] constexpr uint32_t weightLayerCount() const noexcept {
+    return weightLayers ? weightLayers : layers;
   }
   [[nodiscard]] constexpr uint32_t gdnLayerCount() const noexcept {
     return shortConvTaps ? 0 : layers - attentionLayerCount();

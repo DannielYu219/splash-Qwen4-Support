@@ -52,6 +52,7 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
   X(_kv4_g8_d128, 4, 8, 128, 0, SINKS)                     \
   X(_kv4_g8_d128_w512, 4, 8, 128, 512, SINKS)              \
   X(_kv4_g4_d128, 4, 4, 128, 0, UNGATED)                   \
+  X(_kv8_g6_d128, 8, 6, 128, 0, UNGATED)                   \
   X(_kv4_g4_d128_w255, 4, 4, 128, 255, UNGATED)            \
   X(_kv2_g16_d128, 2, 16, 128, 0, GATES_AFTER_QUERIES)     \
   X(_kv2_g16_d128_w2047, 2, 16, 128, 2047, GATES_AFTER_QUERIES)

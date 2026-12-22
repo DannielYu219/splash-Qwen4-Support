@@ -33,7 +33,7 @@ class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
 
-using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
+using TargetWeights = std::variant<Qwen3_8Weights, NanbeigeWeights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
                                    Inkling2LoopWeights, Lfm3Weights, MuseGlimmerWeights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
@@ -173,6 +173,7 @@ void requireCompatibleModel(const LoadedModel &model);
 // beside Qwen4Exp.hpp's: the Qwen3.5 families and Flint have no table to
 // stream.
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &layout);
+[[nodiscard]] SparseRowStoreOptions streamedTableRows(const NanbeigeLayout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Lfm3Layout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const FlintLayout &layout);

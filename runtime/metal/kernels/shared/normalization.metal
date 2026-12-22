@@ -130,6 +130,7 @@ inline void norm_rms_row(device const In *input, device const W *weight,
 NORM_RMS(norm_rms, bfloat, bfloat, bfloat)
 NORM_RMS(norm_rms_f32, bfloat, bfloat, float)
 NORM_RMS(norm_rms_e5, bfloat, bfloat, bfloat, RmsEpsilonE5)
+NORM_RMS(norm_rms_e5_f32, bfloat, bfloat, float, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_input_e5_f32, float, bfloat, float, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_rows_e5_f32, float, float, float, RmsEpsilonE5)
 #undef NORM_RMS

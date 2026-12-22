@@ -27,8 +27,6 @@ constexpr uint32_t kWindowThreads = SPLASH_DRAFT_CONTEXT_SIMDGROUPS * 32;
 // Each split leaves a partial of its attention rows x (head dimensions + max
 // + sum) fp32 values behind the grouped queries.
 constexpr uint32_t kMostSplits = SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
-constexpr uint64_t kPartialBytes = uint64_t{SPLASH_DRAFT_ATTENTION_ROWS} *
-                                   (SPLASH_DRAFT_HEAD_DIMENSION + 2) * sizeof(float);
 
 // Dispatch width of one surrounding phase per lane: one 256-thread group per
 // 256 elements and at least one group per whole-group task.
@@ -114,8 +112,8 @@ const CompiledDraftHeads *compiledHeads(DraftAttentionShape shape) {
 bool normsCompiled(DraftAttentionShape shape) {
   return shape.epsilon == SPLASH_RMS_EPSILON ||
          (shape.epsilon == SPLASH_RMS_EPSILON_E5 &&
-          ((shape.queryHeads == SPLASH_DRAFT_QUERY_HEADS && shape.kvHeads == SPLASH_DRAFT_KV_HEADS) ||
-           (shape.queryHeads == 16 && shape.kvHeads == 4)));
+           ((shape.queryHeads == SPLASH_DRAFT_QUERY_HEADS && shape.kvHeads == SPLASH_DRAFT_KV_HEADS) ||
+            (shape.queryHeads == 16 && shape.kvHeads == 4) || (shape.queryHeads == 48 && shape.kvHeads == 8)));
 }
 
 void requireCompiledShape(DraftAttentionShape shape) {
@@ -154,8 +152,9 @@ std::string normKernelName(std::string_view name, DraftAttentionShape shape, con
 DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
   const uint64_t rows = uint64_t{lanes_} * kRows;
   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
-  const uint64_t partialBytes =
-      uint64_t{lanes_} * draft_query_groups(shape_.queryHeads) * splits_ * kPartialBytes;
+  const uint32_t groupRows = draft_query_group_rows(shape_.queryHeads, shape_.kvHeads);
+  const uint64_t partialBytes = uint64_t{lanes_} * draft_query_groups(shape_.queryHeads, shape_.kvHeads) * splits_ *
+                                groupRows * (SPLASH_DRAFT_HEAD_DIMENSION + 2) * sizeof(float);
   return {rows * shape_.hiddenSize * 2, rows * shape_.qkvSize * 2,
           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
 }
@@ -240,7 +239,7 @@ void DraftAttention::addDecode(metal::CommandGraph &graph, DraftDecodeAttentionB
   requireBytes(lengths, sizeof(DraftAttentionBatchParams), "draft attention lengths");
   requireRings(buffers.rings, lanes, shape);
   // A grid of the query groups, each four query heads of one KV head.
-  const uint32_t groups = draft_query_groups(shape.queryHeads);
+  const uint32_t groups = draft_query_groups(shape.queryHeads, shape.kvHeads);
   graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""),
             {buffers.groupedQueries, buffers.queryKeys, buffers.queryValues, lengths}, {groups, lanes, plan.splits()});
   graph.addresses(buffers.rings);

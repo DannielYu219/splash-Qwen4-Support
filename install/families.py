@@ -181,6 +181,13 @@ class ModelFamily:
 
 FAMILIES = (
     ModelFamily(
+        "Nanbeige4.3-3B",
+        "Nanbeige/Nanbeige4.3-3B-DFlash2",
+        replace(QWEN, stop_tokens=("<|im_end|>",), think_end_id=166104, call_open_id=166105, image_pad=None),
+        SamplingDefaults(temperature=0.6, top_p=0.95, top_k=20),
+        vision=False,
+    ),
+    ModelFamily(
         "LFM3-1.7B",
         "Lottolabs/LFM3-1.7B-DFlash-Drafter",
         replace(QWEN, think_end_id=124902, call_open_id=125019, image_pad=None),

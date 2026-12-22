@@ -147,7 +147,8 @@ readQwenTargetWeights(const Layout &layout, Files &&files, const BlockTargetForm
   result.layout = layout;
   result.layers.reserve(layout.layers);
 
-  for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
+  const uint32_t weightLayers = layout.weightLayerCount();
+  for (uint32_t layerIndex = 0; layerIndex < weightLayers; ++layerIndex) {
     const bool fullAttention = layout.isFullAttentionLayer(layerIndex);
     WeightFile file = files.layer(layerIndex);
     auto &layer = result.layers.emplace_back();
@@ -158,6 +159,8 @@ readQwenTargetWeights(const Layout &layout, Files &&files, const BlockTargetForm
     file.finish();
     result.files.push_back(file.record());
   }
+  for (uint32_t layerIndex = weightLayers; layerIndex < layout.layers; ++layerIndex)
+    result.layers.push_back(result.layers[layerIndex % weightLayers]);
   readQwenTargetHead(result, layout, files, format);
   return result;
 }

@@ -634,6 +634,17 @@ private:
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     // The draft reads its layers' output rows.
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
+    // Nanbeige shares 22 physical layers across two logical passes. llama.cpp
+    // applies output_norm between passes unless skip_loop_final_norm is set;
+    // keep that behavior here without widening or duplicating its Q4 weights.
+    if (weights_.layout.weightLayers && index + 1 == weights_.layout.weightLayerCount() &&
+        index + 1 < weights_.layout.layers) {
+      const metal::MetalBuffer loopRows = b.hidden[(index & 1) ^ 1];
+      ops::Normalization::addRms(step.graph, loopRows, weights_.finalNorm, b.normalized, geometry_.hiddenSize,
+                                 step.rows, b.linearScratch);
+      ops::RowCopy::add(step.graph, b.normalized, {0, geometry_.hiddenSize, 0}, loopRows,
+                        {0, geometry_.hiddenSize, 0}, step.rows, geometry_.hiddenSize);
+    }
   }
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
@@ -667,7 +678,9 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const QwenTargetWeights<Layout, Layer
 }
 
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &, const QwenTargetGeometry &,
-                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+template std::unique_ptr<QwenTarget> makeQwenTarget(const NanbeigeWeights &, const QwenTargetGeometry &,
+                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_6MoeWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const QwenTargetGeometry &,

@@ -697,8 +697,10 @@ void mixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p,
     const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
     b.quantized(p + "attn_k.weight", kvRows, g.hiddenSize);
     b.quantized(p + "attn_v.weight", kvRows, g.hiddenSize);
-    b.floatNorm(p + "attn_q_norm.weight", g.attentionHeadDimension);
-    b.floatNorm(p + "attn_k_norm.weight", g.attentionHeadDimension);
+    if (g.attentionQkNorm) {
+      b.floatNorm(p + "attn_q_norm.weight", g.attentionHeadDimension);
+      b.floatNorm(p + "attn_k_norm.weight", g.attentionHeadDimension);
+    }
     b.quantized(p + "attn_output.weight", g.hiddenSize, g.attentionWidth);
   } else {
     const uint32_t valueRows = g.gdnValueHeads * g.gdnHeadDimension;
@@ -778,6 +780,36 @@ struct HybridGguf final {
   static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
   static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
                      std::vector<Image> &) {}
+};
+
+struct NanbeigeGguf final {
+  static constexpr std::string_view architecture = "nanbeige";
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &, const QwenTargetDimensions &g) {
+    expect("block_count", g.weightLayerCount());
+    expect("context_length", g.nativeContextTokens);
+    expect("embedding_length", g.hiddenSize);
+    expect("feed_forward_length", g.intermediateSize);
+    expect("attention.head_count", g.attentionQueryHeads);
+    expect("attention.head_count_kv", g.attentionKvHeads);
+    expect("attention.key_length", g.attentionHeadDimension);
+    expect("attention.value_length", g.attentionHeadDimension);
+    expectFloat("rope.freq_base", g.rotaryTheta);
+    expect("rope.dimension_count", g.rotaryPairs * 2);
+    expectFloat("attention.layer_norm_rms_epsilon", g.rmsEpsilon);
+    expect("vocab_size", g.vocabularySize);
+    expect("num_loops", 2);
+    expect("skip_loop_final_norm", false);
+  }
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    mixerImage(b, g, p, true);
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &, std::vector<Image> &) {}
 };
 
 // The Qwen4 architecture's GGUFs (qwen4exp): hyper-connection mixes in place of
@@ -958,6 +990,7 @@ struct Lfm3Gguf final {
 // (HybridGguf). Another architecture is refused, so a layout without a family
 // here fails by name rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
+  if (architecture == NanbeigeGguf::architecture) return use(NanbeigeGguf{});
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == Lfm3Gguf::architecture)
     return use(Lfm3Gguf{});
@@ -1004,6 +1037,15 @@ std::vector<Image> familyImages(const GgufFile &file, const QwenTargetDimensions
       file, g, g.layers, options, [&](Builder &b, uint32_t index) { Family::layer(b, g, index); },
       [&](Builder &b) { Family::head(b, g); },
       [&](Problems &problems, std::vector<Image> &images) { Family::tables(file, g, options, problems, images); });
+}
+
+std::vector<Image> nanbeigeImages(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions options) {
+  return targetImages(file, g, g.weightLayerCount(), options,
+                      [&](Builder &b, uint32_t index) { NanbeigeGguf::layer(b, g, index); },
+                      [&](Builder &b) { NanbeigeGguf::head(b, g); },
+                      [&](Problems &problems, std::vector<Image> &images) {
+                        NanbeigeGguf::tables(file, g, options, problems, images);
+                      });
 }
 
 // Adds `section` to the image `b` plans (Section::Kind).
@@ -1372,7 +1414,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   const auto expect = [&](const char *key, uint64_t value) { check.expect(key, value); };
   const auto expectFloat = [&](const char *key, double value) { check.expectFloat(key, value); };
   const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
-  expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
+  expect("block_count", geometry.weightLayerCount() + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
   expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
   if (!geometry.shortConvTaps)
@@ -1452,8 +1494,11 @@ void MetadataCheck::finish() const {
 std::vector<Image> planImages(const GgufFile &file, std::string_view architecture,
                               const QwenTargetDimensions &geometry, PlanOptions options) {
   requireMetadata(file, architecture, geometry);
-  std::vector<Image> images = withFamily(
-      architecture, [&](auto family) { return familyImages<decltype(family)>(file, geometry, options); });
+  std::vector<Image> images = architecture == NanbeigeGguf::architecture
+                                  ? nanbeigeImages(file, geometry, options)
+                                  : withFamily(architecture, [&](auto family) {
+                                      return familyImages<decltype(family)>(file, geometry, options);
+                                    });
   if (file.rotation()) requireRotation(file, geometry, images);
   return images;
 }

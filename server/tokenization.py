@@ -110,6 +110,11 @@ def _encodes_segments_alone(backend):
     depends on whether a segment starts the complete input, not just a
     split. A post-processor has no part in it: prompts encode without the
     tokenizer's own special tokens, and it adds no other."""
+    if type(backend.model).__name__ == "Unigram":
+        if backend.normalizer is not None or backend.pre_tokenizer is None:
+            return False
+        pre = json.loads(backend.pre_tokenizer.__getstate__())
+        return pre.get("type") == "Metaspace" and pre.get("prepend_scheme") in ("always", "first")
     if type(backend.model).__name__ != "BPE" or backend.model.dropout:
         return False
     if backend.pre_tokenizer is None:
