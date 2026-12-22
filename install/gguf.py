@@ -579,13 +579,21 @@ def nanbeige_tokenizer_files(metadata):
     unknown = metadata.require("tokenizer.ggml.unknown_token_id", int)
     if not 0 <= unknown < len(tokens):
         raise ModelError("invalid Nanbeige unknown token id")
+    # llama.cpp treats user-defined SPM pieces as exact trie entries with
+    # score 0, regardless of the GGUF placeholder score (-1000). Control and
+    # unknown tokens are not part of its ordinary-text SPM merge trie.
+    spm_scores = [0.0 if kind == USER_DEFINED_TOKEN else score for score, kind in zip(scores, types, strict=True)]
     try:
         backend = Tokenizer(
-            token_models.Unigram(list(zip(tokens, scores, strict=True)), unk_id=unknown, byte_fallback=True)
+            token_models.Unigram(list(zip(tokens, spm_scores, strict=True)), unk_id=unknown, byte_fallback=True)
         )
-        backend.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="always")
+        # GGUF's llama/SPM path tracks `prepend_scheme=first` across special
+        # token fragments; an ordinary tokenizer backend would reset it for
+        # every fragment. Use `never` here and let PromptTokenizer prepend only
+        # to the first raw fragment, matching llama.cpp's `prepend_space`.
+        backend.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="never")
         backend.decoder = decoders.Sequence(
-            [decoders.ByteFallback(), decoders.Metaspace(replacement="▁", prepend_scheme="always")]
+            [decoders.ByteFallback(), decoders.Metaspace(replacement="▁", prepend_scheme="first")]
         )
     except Exception as error:
         raise ModelError("invalid Nanbeige Unigram vocabulary") from error

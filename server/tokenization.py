@@ -114,7 +114,7 @@ def _encodes_segments_alone(backend):
         if backend.normalizer is not None or backend.pre_tokenizer is None:
             return False
         pre = json.loads(backend.pre_tokenizer.__getstate__())
-        return pre.get("type") == "Metaspace" and pre.get("prepend_scheme") in ("always", "first")
+        return pre.get("type") == "Metaspace" and pre.get("prepend_scheme") in ("always", "first", "never")
     if type(backend.model).__name__ != "BPE" or backend.model.dropout:
         return False
     if backend.pre_tokenizer is None:
@@ -235,6 +235,34 @@ class PromptTokenizer:
             (first, re.compile(f"{re.escape(first)}(?={_rest_pattern(rest)})"))
             for first, rest in rests.items()
         ]
+        self._spm_prepend_first = (
+            type(backend.model).__name__ == "Unigram"
+            and backend.pre_tokenizer is not None
+            and json.loads(backend.pre_tokenizer.__getstate__()).get("type") == "Metaspace"
+        )
+        self._spm_vocab = None
+        if type(backend.model).__name__ == "Unigram":
+            state = json.loads(backend.model.__getstate__())
+            vocab = state["vocab"]
+            control_ids = {
+                token_id
+                for token_id, token in backend.get_added_tokens_decoder().items()
+                if token.special
+            }
+            piece_ids = {}
+            scores = {}
+            byte_ids = {}
+            for token_id, (piece, score) in enumerate(vocab):
+                if piece.startswith("<0x") and piece.endswith(">") and len(piece) == 6:
+                    try:
+                        byte_ids[int(piece[3:5], 16)] = token_id
+                    except ValueError:
+                        pass
+                if token_id in control_ids or (piece.startswith("<0x") and piece.endswith(">")):
+                    continue
+                piece_ids[piece] = token_id
+                scores[piece] = float(score)
+            self._spm_vocab = (piece_ids, scores, state.get("unk_id", 0), byte_ids)
         if self.added:
             # Each whole one, the longest first as the tokenizer finds them.
             self._tokens = re.compile(
@@ -249,6 +277,7 @@ class PromptTokenizer:
             if backend.normalizer is not None:
                 self._plain.normalizer = backend.normalizer
             self._plain.pre_tokenizer = backend.pre_tokenizer
+            self._plain.decoder = backend.decoder
         self.entries = LRUCache(
             self.BUDGET_PROMPTS * max_context * self.BYTES_PER_TOKEN,
             self.LANE_PROMPTS * lanes,
@@ -299,17 +328,84 @@ class PromptTokenizer:
         out, encodes as ordinary text: what the tokenizer does with a text
         it splits at those tokens alone."""
         text = tokenizable(text)
-        if QUOTE not in text and self.literal:
+        if QUOTE not in text and self.literal and not self._spm_prepend_first:
             return self.tokenizer(text, add_special_tokens=False)["input_ids"]
         parts = self._tokens.split(text)
-        plain = self._plain.encode_batch(
-            [unquoted(part) for part in parts[::2]], add_special_tokens=False
-        )
-        tokens = list(plain[0].ids)
-        for token, following in zip(parts[1::2], plain[1:]):
+        first_plain = True
+
+        def encode_plain(part):
+            nonlocal first_plain
+            plain_text = unquoted(part)
+            if self._spm_prepend_first and first_plain and plain_text:
+                plain_text = " " + plain_text
+            if plain_text:
+                first_plain = False
+            return plain_text
+
+        plain_texts = []
+        for index, part in enumerate(parts[::2]):
+            plain_texts.append(encode_plain(part))
+            if index < len(parts[1::2]) and self._spm_prepend_first:
+                # llama.cpp sets prepend_space false when a special-token
+                # fragment is emitted under metaspace_prepend_scheme=first.
+                first_plain = False
+        if self._spm_vocab is not None:
+            plain_ids = [self._spm_encode(part) for part in plain_texts]
+            tokens = list(plain_ids[0])
+        else:
+            plain = self._plain.encode_batch(plain_texts, add_special_tokens=False)
+            plain_ids = [encoded.ids for encoded in plain]
+            tokens = list(plain_ids[0])
+        for token, following in zip(parts[1::2], plain_ids[1:]):
             tokens.append(self.added[token])
-            tokens.extend(following.ids)
+            tokens.extend(following)
         return tokens
+
+    def _spm_encode(self, text):
+        """llama.cpp's SPM tokenizer: repeatedly merge the highest-score
+        adjacent pair when its concatenation is a vocabulary token."""
+        if not text:
+            return []
+        piece_ids, scores, unknown_id, byte_ids = self._spm_vocab
+        text = text.replace(" ", "▁")
+        symbols = list(text)
+        active = [True] * len(symbols)
+        previous = [index - 1 for index in range(len(symbols))]
+        following = [index + 1 for index in range(len(symbols))]
+        if following:
+            following[-1] = -1
+        while True:
+            best = None
+            left = 0
+            while left >= 0:
+                right = following[left]
+                if right >= 0:
+                    merged = symbols[left] + symbols[right]
+                    score = scores.get(merged)
+                    if score is not None and (best is None or score > best[0] or (score == best[0] and left < best[1])):
+                        best = (score, left, right, merged)
+                left = right
+            if best is None:
+                break
+            _, left, right, merged = best
+            symbols[left] = merged
+            active[right] = False
+            following[left] = following[right]
+            if following[right] >= 0:
+                previous[following[right]] = left
+        result = []
+        left = next((index for index, is_active in enumerate(active) if is_active), -1)
+        while left >= 0:
+            piece = symbols[left]
+            token_id = piece_ids.get(piece)
+            if token_id is not None:
+                result.append(token_id)
+            elif byte_ids:
+                result.extend(byte_ids[value] for value in piece.encode("utf-8"))
+            else:
+                result.append(unknown_id)
+            left = following[left]
+        return result
 
     def encode(self, text, salt=0):
         """The tokens of the rendered prompt `text` (tokens) as uint32 words,

@@ -98,7 +98,7 @@ inline void full_qkv_storage_phase(
 }
 
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, typename CacheElement,
-          bool ValuesTokenMajor, class Epsilon = RmsEpsilon>
+          bool ValuesTokenMajor, class Epsilon = RmsEpsilon, bool Interleaved = false>
 inline void full_qkv_storage_phase_no_norm(
     device const bfloat *qkv, device const float *, device const float *, device const float *rope_cos,
     device const float *rope_sin, device bfloat *queries, device const SplashKvPage *page_table,
@@ -120,11 +120,17 @@ inline void full_qkv_storage_phase_no_norm(
   bfloat result = source[thread_index];
   if constexpr (RotaryPairs != 0) {
     if (thread_index < 2 * RotaryPairs) {
-      const uint pair = thread_index % RotaryPairs;
-      const float first = float(source[pair]), second = float(source[pair + RotaryPairs]);
+      const uint pair = Interleaved ? thread_index / 2 : thread_index % RotaryPairs;
+      const uint firstIndex = Interleaved ? pair * 2 : pair;
+      const uint secondIndex = Interleaved ? firstIndex + 1 : pair + RotaryPairs;
+      const float first = float(source[firstIndex]), second = float(source[secondIndex]);
       const float cosine = rope_cos[packed * RotaryPairs + pair], sine = rope_sin[packed * RotaryPairs + pair];
-      result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
-                                          : bfloat(second * cosine + first * sine);
+      if constexpr (Interleaved)
+        result = (thread_index & 1) ? bfloat(first * sine + second * cosine)
+                                    : bfloat(first * cosine - second * sine);
+      else
+        result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
+                                            : bfloat(second * cosine + first * sine);
     }
   }
   if (query) {

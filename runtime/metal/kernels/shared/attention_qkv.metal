@@ -62,7 +62,7 @@
         reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
   }
 
-#define ATTENTION_QKV_NO_NORM(Name, QHeads, KHeads, HeadDim, CacheElement, ...)                                \
+#define ATTENTION_QKV_NO_NORM(Name, QHeads, KHeads, HeadDim, CacheElement, Interleaved, ...)                  \
   kernel void Name(                                                                                           \
       device const bfloat *qkv [[buffer(0)]], device const float *q_norm [[buffer(1)]],                       \
       device const float *k_norm [[buffer(2)]], device const float *rope_cos [[buffer(3)]],                   \
@@ -72,15 +72,15 @@
       uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],             \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                   \
     SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                               \
-    full_qkv_storage_phase_no_norm<QHeads, KHeads, HeadDim, 64, CacheElement, false>(                         \
+    full_qkv_storage_phase_no_norm<QHeads, KHeads, HeadDim, 64, CacheElement, false, RmsEpsilon, Interleaved>(\
         qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                     \
         splash_attention_page_table(page_tables, params, group.z), layout, params, maxima, group, thread_index, \
         lane,                                                                                                  \
         simd_group);                                                                                          \
   }
 
-ATTENTION_QKV_NO_NORM(attention_bf16_qkv_kv8_g6_d128_f32, 48, 8, 128, bfloat)
-ATTENTION_QKV_NO_NORM(attention_q8_qkv_kv8_g6_d128_f32, 48, 8, 128, int8_t)
+ATTENTION_QKV_NO_NORM(attention_bf16_qkv_kv8_g6_d128_f32, 48, 8, 128, bfloat, true)
+ATTENTION_QKV_NO_NORM(attention_q8_qkv_kv8_g6_d128_f32, 48, 8, 128, int8_t, true)
 // Each geometry's instances for its pages' formats and the norm types its
 // families load: bf16 (an MLX target's) and F32, or F32 alone for the Qwen4
 // families' (_kv2_g12_vt and _kv2_g8_vt, whose pages hold token-major values),
